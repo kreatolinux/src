@@ -25,11 +25,6 @@ on:
         description: 'Rootfs profile to base the ISO on'
         required: false
         default: 'tty-live'
-      publish:
-        description: 'Attach the ISO to a GitHub release'
-        required: false
-        default: false
-        type: boolean
   schedule:
     - cron: '0 5 * * MON'
 
@@ -371,16 +366,3 @@ jobs:
             images/*.iso.zst
           if-no-files-found: error
           retention-days: 30
-
-      - name: Attach the ISO to a release
-        if: inputs.publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ISO="${{ steps.iso.outputs.iso }}"
-          gh release create "iso-$(date -u +%Y-%m-%d)" "$ISO" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Jumpstart live ISO $(date -u +%Y-%m-%d)" \
-            --notes "Built from $GITHUB_SHA with --initramfsGenerator=kickoff." \
-            || gh release upload "iso-$(date -u +%Y-%m-%d)" "$ISO" --clobber
