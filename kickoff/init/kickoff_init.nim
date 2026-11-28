@@ -186,9 +186,14 @@ proc loadModules() =
     if fd < 0:
       say("kickoff-init: warning: cannot open " & path)
       continue
-    # finit_module(2): syscall 273 on aarch64 and x86_64 alike for the 64-bit
-    # ABI; loading by path avoids needing a module tree the kernel can search.
-    if syscall(273, fd.cint, "".cstring, 0.cint) != 0:
+    # finit_module(2) is 273 on aarch64's asm-generic ABI but 313 on x86_64;
+    # hardcoding one number silently made every x86 module load fail. Loading
+    # by path avoids needing a module tree the kernel can search.
+    when defined(amd64):
+      const finitModuleSyscall = 313
+    else:
+      const finitModuleSyscall = 273
+    if syscall(finitModuleSyscall, fd.cint, "".cstring, 0.cint) != 0:
       say("kickoff-init: warning: finit_module failed for " & path)
     discard posix.close(fd)
 
