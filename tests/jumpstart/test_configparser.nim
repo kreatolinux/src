@@ -119,3 +119,91 @@ timer sweep {
     var names = getAllUnitsInDir(dir)
     names.sort()
     check names == @["linked", "plain"]
+
+  test "restart policy comes from the header and defaults to no":
+    let dir = getTempDir() / "jumpstart-restart-parser-test"
+    removeDir(dir)
+    createDir(dir)
+    defer: removeDir(dir)
+
+    writeFile(dir / "plain.kg", """
+description: "plain"
+type: "simple"
+service {
+  exec "/bin/example"
+}
+""")
+    let plain = parseUnit(dir, "plain")
+    check plain.restart == rpNo
+    check plain.restartDelayMs == DefaultRestartDelayMs
+    check plain.restartRaw.len == 0
+    check unitDiagnostics(plain).len == 0
+
+    writeFile(dir / "getty.kg", """
+description: "getty"
+type: "simple"
+restart: "always"
+restart_delay: 250
+service {
+  terminal true
+  exec "/bin/busybox getty 115200 ttyAMA0 vt100"
+}
+""")
+    let getty = parseUnit(dir, "getty")
+    check getty.restart == rpAlways
+    check getty.restartDelayMs == 250
+    check unitDiagnostics(getty).len == 0
+
+    writeFile(dir / "worker.kg", """
+description: "worker"
+type: "simple"
+restart: "on-failure"
+service {
+  exec "/bin/example"
+}
+""")
+    let worker = parseUnit(dir, "worker")
+    check worker.restart == rpOnFailure
+    check worker.restartDelayMs == DefaultRestartDelayMs
+
+  test "restart validation reports bad values and oneshot restarts":
+    let dir = getTempDir() / "jumpstart-restart-diag-test"
+    removeDir(dir)
+    createDir(dir)
+    defer: removeDir(dir)
+
+    writeFile(dir / "bad.kg", """
+description: "bad"
+type: "simple"
+restart: "sometimes"
+restart_delay: -5
+service {
+  exec "/bin/example"
+}
+""")
+    let bad = unitDiagnostics(parseUnit(dir, "bad"))
+    check bad.len == 2
+    check "unknown restart policy" in bad[0]
+    check "restart_delay" in bad[1]
+
+    writeFile(dir / "once.kg", """
+description: "once"
+type: "oneshot"
+restart: "always"
+service {
+  exec "/bin/example"
+}
+""")
+    check "oneshot unit is never restarted" in unitDiagnostics(parseUnit(dir, "once"))[0]
+
+    writeFile(dir / "mount.kg", """
+description: "mnt"
+type: "mount"
+restart: "always"
+mount {
+  from "tmpfs"
+  to "/mnt/x"
+  fstype "tmpfs"
+}
+""")
+    check "restart applies to services" in unitDiagnostics(parseUnit(dir, "mount"))[0]

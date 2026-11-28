@@ -1,0 +1,25 @@
+[
+ 4,
+ {
+  "at-spi2-core": {
+   "2.60.7": {
+    "tar.xz": "2.60/at-spi2-core-2.60.7.tar.xz"
+   },
+   "2.61.1": {
+    "tar.xz": "2.61/at-spi2-core-2.61.1.tar.xz"
+   },
+   "2.61.90": {
+    "tar.xz": "2.61/at-spi2-core-2.61.90.tar.xz"
+   },
+   "2.62.0": {
+    "tar.xz": "2.62/at-spi2-core-2.62.0.tar.xz"
+   },
+   "2.62.0.1": {
+    "tar.xz": "2.62/at-spi2-core-2.62.0.1.tar.xz"
+   },
+   "2.62.1": {
+    "tar.xz": "2.62/at-spi2-core-2.62.1.tar.xz"
+   }
+  }
+ }
+]

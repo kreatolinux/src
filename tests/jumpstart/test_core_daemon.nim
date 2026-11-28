@@ -21,6 +21,7 @@ type
     calls: seq[string]
     loads: int
     onDispatch: proc(operation, unit: string) {.closure.}
+    tick: proc(): int {.closure.}
 
 proc callbacks(fake: Fake): ServiceHandlerCallbacks =
   ServiceHandlerCallbacks(
@@ -39,7 +40,8 @@ proc callbacks(fake: Fake): ServiceHandlerCallbacks =
       of "service.status": %*{"state": "active", "detail": "", "enablement": "enabled"}
       of "service.kill", "service.enable", "service.disable": newJObject()
       else: %*{"state": "active"},
-    units: proc(): seq[UnitSnapshot] = @[])
+    units: proc(): seq[UnitSnapshot] = @[],
+    tick: fake.tick)
 
 proc privateDir(path: string) =
   createDir(path)
@@ -319,6 +321,63 @@ suite "daemon request policy":
     check fake.calls[^1].startsWith("unit.deactivate")
 
 suite "daemon robustness":
+  test "the native tick runs every loop turn, but not while shutting down":
+    let base = createTempDir("jsd-", "")
+    defer: removeDir(base)
+    var ticks = 0
+    var wake = 3
+    let fake = Fake()
+    fake.tick = proc(): int =
+      inc ticks
+      wake
+    let d = newTestDaemon(base, fake)
+    d.startup()
+    check d.started
+    let loaded = ticks
+    d.runOnce(1)
+    check ticks == loaded + 1
+    wake = -1
+    d.runOnce(1)
+    check ticks == loaded + 2
+    d.requestShutdown(stSigTerm)
+    let closed = ticks
+    for i in 0 ..< 3: d.runOnce(1)
+    check ticks == closed
+
+  test "a waiting native restart keeps serving control requests":
+    # Automatic restarts run from the loop, not from a reaper callback. A
+    # restart can block for execPre; its ctx.pump must run nested loop turns
+    # (`nativePump`), not just drain the reaper, or a client would wait for the
+    # whole execPre timeout. The tick itself must never be re-entered by those
+    # nested turns.
+    let base = createTempDir("jsd-", "")
+    defer: removeDir(base)
+    let fake = Fake()
+    var d: Daemon
+    var client: Client
+    var ticks = 0
+    var pumps = 0
+    fake.tick = proc(): int =
+      inc ticks
+      if client.isNil: return -1
+      let started = getMonoTime().ticks div 1_000_000
+      while not client.closed and getMonoTime().ticks div 1_000_000 - started < 250:
+        d.nativePump()
+        inc pumps
+      -1
+    d = newTestDaemon(base, fake)
+    let server = d.newServer
+    d.startup()
+    let before = ticks
+    client = server.send(service("web", "status"))
+    d.runOnce(1)
+    check client.closed
+    check parseJson(client.lines[^1])["status"].getStr == "ok"
+    check pumps > 0
+    check ticks == before + 1
+    check d.nativeStack.len == 0
+    check d.frames.len == 0
+
   test "an exception in a loop step is logged and the loop keeps serving":
     let base = createTempDir("jsd-", "")
     defer: removeDir(base)
@@ -388,6 +447,48 @@ suite "daemon robustness":
     check d.exitRequested
     check fake.loads == 0            # no queued load ran
     check d.stateOf("serviceHandler") == csUnloaded
+
+  test "startup completion is notified exactly once (--ready-fd)":
+    let base = createTempDir("jsd-", "")
+    defer: removeDir(base)
+    let d = newTestDaemon(base, Fake(), cmUser)
+    var notified = 0
+    var loadedFirst = false
+    d.config.onStartupComplete = proc() =
+      inc notified
+      loadedFirst = d.stateOf("serviceHandler") == csLoaded
+    d.startup()
+    check d.started
+    check d.settle(proc(): bool = notified > 0)
+    for i in 0 ..< 20: d.runOnce(0)
+    check notified == 1
+    check loadedFirst
+    var complete = 0
+    for line in logLines:
+      if line.contains("startup complete"): inc complete
+    check complete == 1
+
+  test "user mode: site default enabled cores, an invalid site directory is logged":
+    let base = createTempDir("jsd-", "")
+    defer: removeDir(base)
+    let d = newTestDaemon(base, Fake(), cmUser)
+    let server = d.newServer
+    let site = base / "etc/users/cores/enabled"
+    createDir(site)
+    writeFile(site / "9bad", "")
+    d.config.statePaths.userDefaultEnabledDir = site
+    d.config.statePaths.userDefaultOwner = Uid(myUid)
+    d.startup()
+    check d.started
+    check d.enabled == @["serviceHandler"]
+    var warned = 0
+    for line in logLines:
+      if line.contains("site default enabled cores") and line.contains("9bad"): inc warned
+    check warned == 1
+    removeFile(site / "9bad")
+    writeFile(site / "ghost", "")
+    check d.ask(server, service("web", "status"))["status"].getStr == "ok"
+    check d.enabled == @["ghost", "serviceHandler"]   # routing re-reads it
 
   test "routing re-reads the enabled set, so local enable/disable is seen":
     let base = createTempDir("jsd-", "")

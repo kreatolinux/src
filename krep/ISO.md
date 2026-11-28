@@ -144,15 +144,69 @@ live-root setup. The ISO label is `ISOIMAGE`, matching the live-root argument.
 Resources come from `krep/data/iso` or `share/krep/iso`. Use `--dataDir` for an
 explicit command-specific directory:
 
-- `overlay/`: optional common files.
-- `overlays/<init-name>/`: optional metadata-selected files applied afterward.
+- `overlay/`: optional common files, applied first and unconditionally.
+- `overlays/<init-name>/`: optional metadata-selected files, applied afterward.
+- `fragments/<name>/`: optional feature-selected files, applied last. See below.
+- `trim/<name>.kg`: optional live-image trim policy; `--trim live` selects the
+  bundled policy, which drops build-only files and unused locales from a private
+  staged copy of the rootfs.
 - `grub.cfg`: template with `@INIT@`; `--grubConfig` selects another template.
 
-Bundled resources do not enable autologin or remove firstboot services. Passwords
-are unchanged by default. `--clearRootPassword` explicitly clears only the staged
-root password and requires a valid root entry in `/etc/shadow`. It does not set
-up autologin. Custom overlays can intentionally change login policy. Do not treat
-an image with an empty root password as a secure installed system.
+The bundled data directory carries no overlay and no fragment; it does carry
+the `live` trim policy and the GRUB templates. A live medium's
+policy - host name, live user, published password, per-boot machine ID, the sshd
+rule, the getty a display manager replaces - is package content, so it arrives
+through the package manager like every other file and an installed system is
+never mistaken for a live one. For a Jumpstart medium that package is
+`kreato-live-essentials`; the resources here only say how to assemble the
+medium.
+
+Bundled resources do not enable autologin or remove firstboot services. The
+staged rootfs passwords are unchanged by the ISO build; a live image's password
+policy comes from its packages. `--clearRootPassword` explicitly clears only the
+staged root password and requires a valid root entry in `/etc/shadow`. It does
+not set up autologin. A custom `--dataDir` can intentionally change login
+policy. Do not treat an image with an empty root password as a secure installed
+system.
+
+## Overlay fragments
+
+A feature that only some images of an init have belongs in a fragment: `krep
+iso` applies a fragment only when the rootfs it is about to stage has the paths
+its manifest names. The same mechanism works for every init, not just Jumpstart.
+
+```
+fragments/<name>/fragment.kg     declarative Kongue manifest
+fragments/<name>/overlay/...     rootfs-relative files to copy
+```
+
+```kongue
+description: "One line, required"
+init: "jumpstart"        # optional: only for this init; absent means every init
+requires: [ ... ]        # every path must exist in the input rootfs
+requires_any: [ ... ]    # at least one must exist
+excludes: [ ... ]        # none may exist
+```
+
+Only those five fields are accepted, and a list may not be empty. Conditions are
+literal rootfs-relative paths, not patterns, and are evaluated against the input
+rootfs before any overlay is copied, so a fragment cannot depend on a file another
+overlay or fragment adds. They resolve with the same chroot semantics as the copy:
+`usr/sbin/sshd` matches through a `usr/sbin -> bin` link, and an absolute link
+never reaches the host. Prefer a path that exists only when the feature is
+installed (a unit file, a binary, a configuration file) over a package database,
+which an archive input does not have.
+
+A fragment may replace a file from `overlay/` or `overlays/<init>/`; two
+fragments writing the same path is an error. Fragments apply in directory-name
+order.
+
+No fragments are bundled, for the reason in the previous section: optional live
+features are installed by a package, which is the only writer that can also
+behave correctly on an installed system. The mechanism stays for a `--dataDir`
+of your own. Rootfs builds select a declarative configuration from
+`krep/data/rootfs/arch/<arch>/configs/` with `--buildType`; the live examples are
+`gnome-live.kg` and `tty-live.kg`.
 
 ## Output, concurrency, and recovery
 

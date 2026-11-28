@@ -10,12 +10,12 @@ import posix
 import tables
 import strutils
 import parsecfg
-import posix_utils
 import ./types
 import ../config
 import ../sqlite
 import ../commonPaths
 import ../commonTasks
+import ../arch
 
 proc initBuildEnvVars*(cfg: BuildConfig): Table[string, string] =
   ## Initializes all environment variables for the build process.
@@ -35,17 +35,9 @@ proc initBuildEnvVars*(cfg: BuildConfig): Table[string, string] =
   if cfg.isBootstrap:
     envVars["KPKG_BOOTSTRAP"] = "1"
 
-  # Architecture info
-  var arch: string
-  if cfg.target != "default":
-    arch = cfg.target.split("-")[0]
-  else:
-    arch = uname().machine
-
-  if arch == "amd64":
-    arch = "x86_64"
-
-  envVars["KPKG_ARCH"] = arch
+  # Architecture info. KPKG_ARCH must match the suffix kpkg resolves for
+  # `sources_<arch>` / `depends_<arch>`, so both go through modules/arch.nim.
+  envVars["KPKG_ARCH"] = archNameFromTarget(cfg.target)
   envVars["KPKG_TARGET"] = actTarget
   envVars["KPKG_HOST_TARGET"] = systemTarget(cfg.actualRoot)
 

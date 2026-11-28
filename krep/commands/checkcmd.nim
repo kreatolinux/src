@@ -5,6 +5,8 @@ import ../../kpkg/modules/run3/run3
 import ../modules/backends/arch
 import ../modules/backends/repology
 import ../modules/backends/githubReleases
+import ../modules/backends/gnome
+import ../modules/backends/gitlab
 
 proc isUpstreamCheckEligible*(packageDir: string): bool =
   ## Return false only when a run3 package explicitly disables upstream checks.
@@ -120,6 +122,10 @@ proc check*(package: string, repo: string, backend: string, autoUpdate = true,
         quit(1)
       githubReleasesCheck(package, repo, githubReleasesRepo, autoUpdate,
               skipIfDownloadFails, trimString, verbose)
+    of "gnome":
+      gnomeCheck(package, repo, autoUpdate, skipIfDownloadFails, verbose)
+    of "gitlab":
+      gitlabCheck(package, repo, autoUpdate, skipIfDownloadFails, verbose)
     else:
       echo "Unknown backend: "&actualBackend
       quit(1)

@@ -1,4 +1,5 @@
 import os
+import posix
 import ../../common/logging
 
 proc set_default_cc*(buildDir: string, cc: string) =
@@ -104,9 +105,10 @@ proc initDirectories*(buildDirectory: string, arch: string, silent = false) =
   setFilePermissions(buildDirectory&"/home", {fpUserExec, fpUserWrite,
           fpUserRead, fpGroupExec, fpGroupRead, fpOthersExec, fpOthersRead})
 
-  setFilePermissions(buildDirectory&"/tmp", {fpUserExec, fpUserWrite,
-          fpUserRead, fpGroupExec, fpGroupWrite, fpGroupRead, fpOthersExec,
-          fpOthersWrite, fpOthersRead})
+  # /tmp must be 1777: world-writable *and* sticky, or any user can delete or
+  # replace other users' files; setFilePermissions cannot set the sticky bit.
+  if posix.chmod(cstring(buildDirectory&"/tmp"), Mode(0o1777)) != 0:
+    raise newException(OSError, "cannot set mode 1777 on " & buildDirectory & "/tmp")
 
   setFilePermissions(buildDirectory&"/usr/local", {fpUserExec, fpUserWrite,
           fpUserRead, fpGroupExec, fpGroupRead, fpOthersExec, fpOthersRead})

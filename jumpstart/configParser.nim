@@ -22,6 +22,11 @@ type
     omSkip = "skip"
     omRun = "run"
 
+  RestartPolicy* = enum
+    rpNo = "no"                ## Never restart (the default).
+    rpOnFailure = "on-failure" ## Restart a main process that exited non-zero.
+    rpAlways = "always"        ## Restart after every self-inflicted exit.
+
   ServiceConfig* = object
     name*: string
     exec*: string
@@ -59,10 +64,19 @@ type
     services*: seq[ServiceConfig]
     timers*: seq[TimerConfig]
     mounts*: seq[MountConfig]
+    restart*: RestartPolicy    ## `restart` header variable; `no` unless set.
+    restartRaw*: string        ## `restart` as written ("" if absent).
+    restartDelayMs*: int       ## `restart_delay` in milliseconds.
+    restartDelayRaw*: string   ## `restart_delay` as written ("" if absent).
     # Raw declarations, kept so validation can report what parsing tolerates.
     typeName*: string          ## `type` exactly as written ("" if absent).
     hasDescription*: bool
     functionBlocks*: seq[string] ## Every function block, as `name qualifier`.
+
+const
+  DefaultRestartDelayMs* = 100
+  MaxRestartDelayMs* = 60_000
+  ValidRestartPolicies* = ["no", "on-failure", "always"]
 
 proc parseUnitTypeStr(s: string): UnitType =
   case s.toLowerAscii()
@@ -78,6 +92,23 @@ proc parseOnMissed(s: string): OnMissedBehavior =
   case s.toLowerAscii()
   of "run": omRun
   else: omSkip
+
+proc parseRestartPolicy*(s: string): RestartPolicy =
+  ## Unknown values mean `no`; `unitDiagnostics` reports them.
+  case s.strip.toLowerAscii()
+  of "on-failure": rpOnFailure
+  of "always": rpAlways
+  else: rpNo
+
+proc parseRestartDelayMs*(s: string): int =
+  ## Clamped to 0 .. MaxRestartDelayMs; an unparsable value is the default and
+  ## is reported by `unitDiagnostics`.
+  let text = s.strip
+  try:
+    result = parseInt(text)
+  except ValueError:
+    return DefaultRestartDelayMs
+  result = max(0, min(result, MaxRestartDelayMs))
 
 proc literalArg*(arg: string): string =
   ## Kongue keeps a quoted function-call argument as written, quotes and
@@ -206,6 +237,8 @@ proc parseUnit*(configPath: string, unitName: string): UnitConfig =
   ## unitName: Name of the unit (without .kg extension)
   result = UnitConfig(
     name: unitName,
+    restart: rpNo,
+    restartDelayMs: DefaultRestartDelayMs,
     subDepends: initTable[string, seq[string]](),
     subAfter: initTable[string, seq[string]]()
   )
@@ -233,10 +266,23 @@ proc parseUnit*(configPath: string, unitName: string): UnitConfig =
       of "type":
         result.typeName = varNode.varValue
         result.unitType = parseUnitTypeStr(varNode.varValue)
+      of "restart":
+        result.restartRaw = literalArg(varNode.varValue)
+        result.restart = parseRestartPolicy(result.restartRaw)
+      of "restart_delay":
+        result.restartDelayRaw = literalArg(varNode.varValue)
+        result.restartDelayMs = parseRestartDelayMs(result.restartDelayRaw)
       else:
         discard
     of nkListVariable:
       case varNode.listName
+      of "restart_delay":
+        # Kongue's lexer emits '-' as tkDash, so a bare negative number is
+        # parsed as a one-item list (`-5` -> `5`). Keep the sign so validation
+        # can report it instead of silently using the default delay.
+        if varNode.listItems.len == 1 and varNode.listOp == opSet:
+          result.restartDelayRaw = "-" & varNode.listItems[0]
+          result.restartDelayMs = parseRestartDelayMs(result.restartDelayRaw)
       of "wants":
         if varNode.listQualifier == "":
           case varNode.listOp
@@ -378,6 +424,24 @@ proc unitDiagnostics*(config: UnitConfig): seq[string] =
         names):
       if name in seen: result.add("duplicate sub-unit name: " & name)
       else: seen.add(name)
+  if config.restartRaw.len > 0 and
+      config.restartRaw.strip.toLowerAscii() notin ValidRestartPolicies:
+    result.add("unknown restart policy '" & config.restartRaw &
+      "' (expected one of " & ValidRestartPolicies.join(", ") & ")")
+  if config.restartDelayRaw.len > 0:
+    var valid = false
+    try:
+      let value = parseInt(config.restartDelayRaw.strip)
+      valid = value >= 0 and value <= MaxRestartDelayMs
+    except ValueError:
+      valid = false
+    if not valid:
+      result.add("restart_delay must be a number of milliseconds between 0 and " &
+        $MaxRestartDelayMs & ", got '" & config.restartDelayRaw & "'")
+  if config.unitType == utOneshot and config.restart != rpNo:
+    result.add("a oneshot unit is never restarted: remove restart or use type simple")
+  elif config.unitType notin {utSimple, utMulti} and config.restart != rpNo:
+    result.add("restart applies to services, not to a " & config.typeName & " unit")
   for svc in config.services:
     if config.unitType == utMulti and svc.exec.len == 0:
       result.add("service " & svc.name & " has no exec command")

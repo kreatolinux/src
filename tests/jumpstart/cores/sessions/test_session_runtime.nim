@@ -17,6 +17,9 @@ const FakeDaemon = """
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <time.h>
 extern char **environ;
 static void copy(FILE *out, const char *path, const char *prefix) {
   char line[512]; FILE *in = fopen(path, "r");
@@ -31,6 +34,18 @@ int main(int argc, char **argv) {
   FILE *f = fopen(path, "w");
   fprintf(f, "argv1=%s\nuid=%d euid=%d gid=%d\n", argc > 1 ? argv[1] : "",
           getuid(), geteuid(), getgid());
+  fprintf(f, "args=");
+  for (int i = 1; i < argc; i++) fprintf(f, "%s%s", i > 1 ? " " : "", argv[i]);
+  fprintf(f, "\n");
+  /* Descriptors >= 3 other than the readiness pipe must not be inherited. */
+  DIR *d = opendir("/proc/self/fd"); struct dirent *e;
+  fprintf(f, "fds=");
+  while (d && (e = readdir(d))) {
+    int n = atoi(e->d_name);
+    if (e->d_name[0] != '.' && n >= 3 && n != dirfd(d) && n != fileno(f)) fprintf(f, "%d,", n);
+  }
+  if (d) closedir(d);
+  fprintf(f, "\nfd3cloexec=%d\n", fcntl(3, F_GETFD) >= 0 ? (fcntl(3, F_GETFD) & FD_CLOEXEC) : -1);
   if (getcwd(cwd, sizeof cwd)) fprintf(f, "cwd=%s\n", cwd);
   for (char **e = environ; *e; e++) fprintf(f, "env:%s\n", *e);
   copy(f, "/proc/self/status", "Cap"); copy(f, "/proc/self/status", "NoNewPrivs");
@@ -49,6 +64,13 @@ int main(int argc, char **argv) {
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0) return errno == EADDRINUSE ? 1 : 2;
   listen(fd, 8);
+  /* The readiness pipe: "ok" answers at once, "late" after a second, "eof"
+     closes it without a byte, "silent" keeps it open and never answers. */
+  if (strcmp(mode, "late") == 0) { struct timespec t = {1, 0}; nanosleep(&t, NULL); }
+  if (strcmp(mode, "ok") == 0 || strcmp(mode, "late") == 0) {
+    if (write(3, "R", 1) != 1) return 4;
+    close(3);
+  } else if (strcmp(mode, "eof") == 0) close(3);
   for (;;) { int c = accept(fd, NULL, NULL); if (c >= 0) close(c); }
 }
 """
@@ -133,13 +155,19 @@ suite "Linux user daemon session runtime":
         check "size=" in mountLine
         let r = report()
         check "argv1=--user" in r
+        check "args=--user --ready-fd 3\n" in r          # readiness pipe, fd 3
+        check "fds=3,\n" in r                             # nothing else leaks in
+        check "fd3cloexec=0" in r
+        check logs[^1].contains("is ready")
         check ("uid=" & $tester.uid & " euid=" & $tester.uid & " gid=" & $tester.gid) in r
         check ("cwd=" & home) in r
         check "CapEff:\t0000000000000000" in r
         check "CapPrm:\t0000000000000000" in r
-        check "CapBnd:\t0000000000000000" in r
         check "CapAmb:\t0000000000000000" in r
-        check "NoNewPrivs:\t1" in r
+        # The bounding set and no_new_privs are inherited across execve and
+        # would apply to the whole session, breaking set-user-ID programs
+        # such as sudo. The daemon itself holds no capability.
+        check "NoNewPrivs:\t0" in r
         check "2345" in r                                 # supplementary group
         var env: seq[string]
         for line in r.splitLines:
@@ -202,6 +230,43 @@ suite "Linux user daemon session runtime":
         check ops.start(tester, srUnexpectedExit) == soStarted
         ops.stop(tester)
         settle(proc(): bool = exits.len == 2)
+        check not dirExists(runtimeDir)
+
+      test "start waits for the readiness byte after the socket (Kreato)":
+        setMode("late")
+        logs.setLen(0)
+        exits.setLen(0)
+        let before = config.now()
+        check ops.start(tester, srFirstSession) == soStarted
+        check config.now() - before >= 1_000
+        check logs[^1].contains("is ready")
+        ops.stop(tester)
+        settle(proc(): bool = exits.len == 1)
+
+      test "EOF on the readiness pipe: started but not ready, at once":
+        setMode("eof")
+        logs.setLen(0)
+        exits.setLen(0)
+        let before = config.now()
+        check ops.start(tester, srFirstSession) == soStarted
+        check config.now() - before < 5_000
+        check logs[^1].contains("started but not ready (closed without readiness)")
+        check runtime.userPid(tester.uid) > 1
+        ops.stop(tester)
+        settle(proc(): bool = exits.len == 1)
+
+      test "no readiness byte: the start still succeeds after the readiness timeout":
+        setMode("silent")
+        logs.setLen(0)
+        exits.setLen(0)
+        runtime.config.readyWaitMs = 1_500
+        defer: runtime.config.readyWaitMs = UserReadyWaitMs
+        let before = config.now()
+        check ops.start(tester, srFirstSession) == soStarted
+        check config.now() - before >= 1_500
+        check logs[^1].contains("started but not ready (timed out)")
+        ops.stop(tester)
+        settle(proc(): bool = exits.len == 1)
         check not dirExists(runtimeDir)
 
       test "a daemon that never opens its socket fails after 10 seconds and is killed":

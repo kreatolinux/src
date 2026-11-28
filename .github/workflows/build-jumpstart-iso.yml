@@ -24,7 +24,7 @@ on:
       buildType:
         description: 'Rootfs profile to base the ISO on'
         required: false
-        default: 'jumpstart-image'
+        default: 'tty-live'
       publish:
         description: 'Attach the ISO to a GitHub release'
         required: false
@@ -170,7 +170,7 @@ jobs:
           # Input defaults only apply to workflow_dispatch. A scheduled run has
           # no inputs at all, so without this the profile expands to nothing and
           # the failure is "configs/.kg not found".
-          PROFILE="${{ inputs.buildType || 'jumpstart-image' }}"
+          PROFILE="${{ inputs.buildType || 'tty-live' }}"
           CFG="krep/data/rootfs/arch/${KREP_ARCH}/configs/${PROFILE}.kg"
 
           if [ ! -f "$CFG" ]; then

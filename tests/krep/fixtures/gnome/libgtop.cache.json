@@ -1,0 +1,19 @@
+[
+ 4,
+ {
+  "libgtop": {
+   "2.40.0": {
+    "tar.xz": "2.40/libgtop-2.40.0.tar.xz"
+   },
+   "2.41.1": {
+    "tar.xz": "2.41/libgtop-2.41.1.tar.xz"
+   },
+   "2.41.2": {
+    "tar.xz": "2.41/libgtop-2.41.2.tar.xz"
+   },
+   "2.41.3": {
+    "tar.xz": "2.41/libgtop-2.41.3.tar.xz"
+   }
+  }
+ }
+]

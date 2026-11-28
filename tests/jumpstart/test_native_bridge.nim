@@ -173,6 +173,43 @@ suite "native services":
     check bridge.status("once")["detail"].getStr == "stopped"
     check not bridge.status("once").hasKey("exit_code")
 
+  test "restart policies are driven by the loop's tick":
+    let root = tempRoot("restart")
+    let marker = root / "second-run"
+    # The first run fails, the restarted one stays up.
+    service(root, "flap", "/bin/sh -c 'if [ -e " & marker & " ]; then sleep 30; " &
+      "else : > " & marker & "; exit 1; fi'",
+      extra = "restart: \"always\"\nrestart_delay: 10\n")
+    let bridge = newBridge(root)
+    defer: bridge.cleanup(root)
+    check not bridge.callbacks().tick.isNil
+    discard bridge.dispatch("service.start", "flap")
+    check bridge.settle("flap", "failed")
+    # One automatic restart is pending and the tick reports it.
+    check bridge.tickRestarts() >= 0
+    var waited = 0
+    while waited < 3000 and bridge.status("flap")["state"].getStr != "active":
+      discard bridge.tickRestarts()
+      bridge.ctx.pump()
+      sleep(10); waited += 10
+    check bridge.status("flap")["state"].getStr == "active"
+    check bridge.tickRestarts() == -1
+    # A requested stop cancels a restart and leaves nothing pending.
+    check bridge.dispatch("service.stop", "flap")["state"].getStr == "inactive"
+    check bridge.tickRestarts() == -1
+
+  test "unit.deactivate cancels pending restarts":
+    let root = tempRoot("deactivate-restart")
+    service(root, "crash", "/bin/sh -c 'exit 1'",
+      extra = "restart: \"always\"\nrestart_delay: 60000\n")
+    let bridge = newBridge(root)
+    defer: bridge.cleanup(root)
+    discard bridge.dispatch("service.start", "crash")
+    check bridge.settle("crash", "failed")
+    check bridge.tickRestarts() >= 0
+    discard bridge.dispatch("unit.deactivate", "")
+    check bridge.tickRestarts() == -1
+
   test "kill validates signals and requires a running service":
     let root = tempRoot("kill")
     service(root, "web", "sleep 30")

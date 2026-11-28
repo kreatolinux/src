@@ -26,11 +26,11 @@ when isMainModule:
       [check, help = {
         "package": "Package name or quoted wildcard pattern",
         "repo": "Repository directory",
-        "backend": "Upstream backend (repology, arch, githubReleases)"}],
+        "backend": "Upstream backend (repology, arch, githubReleases, gnome, gitlab)"}],
       [update, help = {
         "package": "Package name or quoted wildcard pattern",
         "repo": "Repository directory",
-        "backend": "Upstream backend (repology, arch, githubReleases)"}],
+        "backend": "Upstream backend (repology, arch, githubReleases, gnome, gitlab)"}],
       [clean], [lint], [fmt], [convert],
       [generate, doc = "Generate a build matrix or documentation",
         usage = "$doc\n\n  krep generate {matrix|markdown|manpage} [options]\n\n" &
@@ -49,7 +49,12 @@ when isMainModule:
       "clearRootPassword": "Explicitly clear the staged root password (insecure)",
       "name": "Output filename ending in .iso",
       "overwrite": "Atomically replace an existing output ISO",
-      "initramfsGenerator": "Initramfs generator: dracut (default) or kickoff; booster is rejected for ISOs"}],
+      "initramfsGenerator": "Initramfs generator: dracut (default) or kickoff; booster is rejected for ISOs",
+      "trim": "Trim policy for the staged copy: none (default), a name from the ISO data trim/ directory (e.g. live), or a .kg file",
+      "firmware": "Override the trim policy's firmware mode: keep or trim",
+      "squashfsCompression": "Squashfs compressor: gzip, xz, zstd, lz4 or lzo (default: trim policy, else gzip)",
+      "squashfsBlockSize": "Squashfs block size, e.g. 128K or 1M (default: trim policy, else 128K)",
+      "squashfsCompressionLevel": "Compression level for gzip, zstd or lzo (default: trim policy)"}],
       [disk, help = {
       "rootfs": "Input rootfs directory or trusted tar archive",
       "kernelVersion": "Rootfs kernel version (required when ambiguous)",

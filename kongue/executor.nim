@@ -26,7 +26,7 @@ proc executeNode*(ctx: ExecutionContext, node: AstNode): int =
 
     case node.kind
     of nkExec:
-        return ctx.builtinExec(node.execCmd)
+        return ctx.builtinExec(node.execCmd, "line " & $node.line)
 
     of nkMacro:
         # Use macro hook if available, otherwise report error
@@ -37,34 +37,32 @@ proc executeNode*(ctx: ExecutionContext, node: AstNode): int =
             return 1
 
     of nkPrint:
-        ctx.builtinPrint(node.printText)
+        ctx.builtinPrint(node.printText, "line " & $node.line)
         return 0
 
     of nkCd:
-        if ctx.builtinCd(node.cdPath):
+        if ctx.builtinCd(node.cdPath, "line " & $node.line):
             return 0
         else:
             return 1
 
     of nkEnv:
-        ctx.builtinEnv(node.envVar, node.envValue)
+        ctx.builtinEnv(node.envVar, node.envValue, "line " & $node.line)
         return 0
 
     of nkLocal:
-        ctx.builtinLocal(node.localVar, node.localValue)
+        ctx.builtinLocal(node.localVar, node.localValue, "line " & $node.line)
         return 0
 
     of nkGlobal:
-        ctx.builtinGlobal(node.globalVar, node.globalValue)
+        ctx.builtinGlobal(node.globalVar, node.globalValue, "line " & $node.line)
         return 0
 
     of nkWrite:
-        ctx.builtinWrite(node.writePath, node.writeContent)
-        return 0
+        return ctx.builtinWrite(node.writePath, node.writeContent, "line " & $node.line)
 
     of nkAppend:
-        ctx.builtinAppend(node.appendPath, node.appendContent)
-        return 0
+        return ctx.builtinAppend(node.appendPath, node.appendContent, "line " & $node.line)
 
     of nkContinue:
         return exitContinue
@@ -73,7 +71,7 @@ proc executeNode*(ctx: ExecutionContext, node: AstNode): int =
         return exitBreak
 
     of nkIf:
-        if ctx.evaluateCondition(node.condition):
+        if ctx.evaluateCondition(node.condition, "line " & $node.line):
             for stmt in node.thenBranch:
                 let exitCode = ctx.executeNode(stmt)
                 if exitCode != 0:

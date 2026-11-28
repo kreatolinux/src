@@ -6,7 +6,9 @@
 ## - Function definitions
 ## - Control flow (if/else, for loops)
 ## - Built-in commands (exec, print, cd, env, local, global, write, append)
-## - Extensible through hooks (execHook, macroHook)
+## - Extensible through hooks (execHook, macroHook, writeHook, appendHook,
+##   commandResultHook, commandResultContextHook)
+## - Optional shell-variable mode via ExecutionContext.shellVariables
 ##
 ## Basic usage:
 ##   import kongue
@@ -25,6 +27,16 @@
 ##   ctx.execHook = proc(ctx: ExecutionContext, cmd: string, silent: bool): tuple[output: string, exitCode: int] =
 ##     # Custom execution logic
 ##     ...
+##
+## File writes can be confined by installing the FileHook fields:
+##   ctx.writeHook = proc(ctx: ExecutionContext, path, content: string): int =
+##     # Validate `path`, write `content`, return 0 on success or non-zero on error
+##   ctx.appendHook = proc(ctx: ExecutionContext, path, content: string): int =
+##     # Same contract for append
+##
+## Set `ctx.shellVariables = true` when command text will be run by a shell:
+## undefined Kongue names are then left for that shell instead of resolving to
+## an empty string. Literal-dollar markers are escaped only at the exec boundary.
 
 # Core modules
 import ast

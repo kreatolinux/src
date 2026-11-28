@@ -42,12 +42,21 @@ proc prepareCgroup*(ctx: NativeContext; name: string): string =
   except CatchableError as e:
     nativeFail(ecCgroup, "cannot create cgroup for " & name & ": " & e.msg)
 
-proc startService*(ctx: NativeContext; serviceName: string) =
+proc startService*(ctx: NativeContext; serviceName: string;
+                   automatic = false): bool =
   ## Start a service (`foo` or `foo::bar`). Starting a running service is a
-  ## success. Raises CoreError on failure.
+  ## success. Raises CoreError on failure. Returns false when a stop, an
+  ## explicit start or a shutdown invalidated this start while execPre ran;
+  ## in that case no process was spawned and no record was installed.
+  ## `automatic` keeps the start-rate window, which an explicit start resets.
   if ctx.isRunning(serviceName):
     info "Service " & serviceName & " is already running, not starting it again"
-    return
+    return true
+  if not automatic:
+    ctx.clearRestartAttempts(serviceName)
+    ctx.invalidateService(serviceName)
+  let observed = ctx.findService(serviceName)
+  let generation = ctx.currentGeneration(serviceName)
   let (unit, serviceConfig) = ctx.findServiceConfig(serviceName)
   if serviceConfig.exec.len == 0:
     nativeFail(ecBackend, "service " & serviceName & " has no exec command")
@@ -74,9 +83,16 @@ proc startService*(ctx: NativeContext; serviceName: string) =
     except CatchableError as e:
       nativeFail(ecBackend, "execPre of " & serviceName & " failed: " & e.msg)
 
+  # A nested turn during execPre may have stopped or replaced this unit, or
+  # the daemon may be shutting down. Recheck before spawning: the older start
+  # must never overwrite the newer record or resurrect its state.
+  if not ctx.startStillValid(serviceName, observed, generation):
+    info "Start of " & serviceName & " cancelled before spawn"
+    return false
   let record = ServiceRecord(name: serviceName, terminal: serviceConfig.terminal,
     oneshot: unit.unitType == utOneshot, postCommand: serviceConfig.execPost,
-    cgroup: cgroup, running: true)
+    cgroup: cgroup, running: true, restart: unit.restart,
+    restartDelayMs: unit.restartDelayMs, generation: ctx.nextServiceGeneration(serviceName))
   # Only explicitly interactive services inherit PID 1's terminal. Ordinary
   # daemons get their own session and cannot consume console input.
   try:
@@ -92,3 +108,4 @@ proc startService*(ctx: NativeContext; serviceName: string) =
   record.startSeq = ctx.nextSequence()
   ctx.services[serviceName] = record
   ok "Started " & serviceName
+  true

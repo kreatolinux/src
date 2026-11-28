@@ -4,6 +4,7 @@ import strutils
 import sequtils
 import telemetry/main as telemetry
 import tables
+import std/locks
 
 # Archive-root transport metadata, not installed package payload.
 const archiveRootMetadata* = ["pkgsums.ini", "pkgInfo.ini"]
@@ -11,6 +12,12 @@ const archiveRootMetadata* = ["pkgsums.ini", "pkgInfo.ini"]
 proc isArchiveRootMetadata*(path: string): bool =
   ## True only for archive-root metadata entries (no directory component).
   result = path in archiveRootMetadata
+
+# libarchive's disk writer reads the process umask by setting it to 0 and
+# back (libarchive issue #1876 / CVE-2023-30571). Parallel install workers can
+# interleave and leave it at 0, so every directory kpkg creates is 0777.
+var diskWriterLock: Lock
+initLock(diskWriterLock)
 
 # libarchive bindings
 {.passL: "-larchive".}
@@ -200,8 +207,11 @@ proc extractImpl(fileName: string, path = getCurrentDir(), ignoreFiles = @[""],
   # Extracts a file to a directory.
   # Based on untar.c in libarchive/examples
 
-  if not isAdmin():
-    raise newException(OSError, "You need to be root to continue")
+  # Extraction itself needs no global privilege check: callers that install
+  # into a system root enforce their own privilege policy. Honour ownership
+  # metadata only when the process can actually set it, so an unprivileged
+  # concurrent extraction into a private directory still succeeds.
+  let ownerFlags: cint = if isAdmin(): cint(ARCHIVE_EXTRACT_OWNER) else: 0
 
   if not dirExists(path):
     raise newException(OSError, '`'&path&"` doesn't exist")
@@ -216,9 +226,11 @@ proc extractImpl(fileName: string, path = getCurrentDir(), ignoreFiles = @[""],
   var r: cint
 
   a = archiveReadNew()
-  ext = archiveWriteDiskNew()
+  withLock(diskWriterLock):
+    ext = archiveWriteDiskNew()
   discard archiveWriteDiskSetOptions(ext, ARCHIVE_EXTRACT_TIME +
-      ARCHIVE_EXTRACT_FFLAGS + ARCHIVE_EXTRACT_PERM + ARCHIVE_EXTRACT_ACL + ARCHIVE_EXTRACT_OWNER)
+      ARCHIVE_EXTRACT_FFLAGS + ARCHIVE_EXTRACT_PERM + ARCHIVE_EXTRACT_ACL +
+      ownerFlags)
   discard archiveReadSupportFormatAll(a)
   discard archiveReadSupportFilterAll(a)
   # Read filenames as raw bytes to avoid charset conversion issues with non-ASCII filenames
@@ -277,7 +289,8 @@ proc extractImpl(fileName: string, path = getCurrentDir(), ignoreFiles = @[""],
           not dirExists(fullEntryPath):
         removeFile(fullEntryPath)
 
-      r = archiveWriteHeader(ext, entry)
+      withLock(diskWriterLock):
+        r = archiveWriteHeader(ext, entry)
       if r != ARCHIVE_OK:
         # A failed header leaves libarchive's disk writer in its header state;
         # calling archiveWriteDataBlock after that is invalid and can corrupt
@@ -372,7 +385,11 @@ proc createArchive*(fileName: string, path = getCurrentDir(), format = "auto",
 
       discard archiveReadDiskSetStandardLookup(disk)
 
-      r = archiveReadDiskOpen(disk, cstring(relativePath(i, getCurrentDir())))
+      # `i` is yielded from `path`; make the archive member relative to that
+      # source root, not to the process cwd (which is temporarily changed to
+      # the same root here). Otherwise members can contain ../ traversal and
+      # extract() correctly refuses them.
+      r = archiveReadDiskOpen(disk, cstring(relativePath(i, path)))
 
       if r != ARCHIVE_OK:
         discard archiveReadFree(disk)

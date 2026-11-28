@@ -27,7 +27,9 @@ import ./daemon_loop
 proc startupSteps*(d: Daemon) =
   d.rediscover()
   try:
-    d.enabled = readEnabledState(d.config.statePaths).enabled
+    let state = readEnabledState(d.config.statePaths)
+    d.enabled = state.enabled
+    d.noteUserDefaultError(state.userDefaultError)
   except CoreError as e:
     # §20.2 step 4: a fixed rule, not a fallback.
     d.stateError = some((e.code, e.msg))

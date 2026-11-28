@@ -5,7 +5,7 @@
 ## recursively typed, and its function section is parsed with exact names.
 
 import std/[strutils, sets]
-import ast, lexer, parser
+import ast, lexer, parser, utils
 
 type
   ManifestParseError* = object of CatchableError
@@ -22,23 +22,41 @@ proc manifestError(msg: string, line: int, col = 1) {.noreturn.} =
   e.col = col
   raise e
 
-proc stripComment(s: string): string =
+proc stripComment(s: string, tripleState: var bool): string =
+  ## Strip a trailing comment, carrying an open triple-quoted string across
+  ## lines. `#` inside `"""..."""` is text, not the start of a comment.
   var quote = '\0'
   var escaped = false
-  for i, c in s:
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if tripleState:
+      if c == '"' and i + 2 < s.len and s[i + 1] == '"' and s[i + 2] == '"':
+        tripleState = false
+        i += 3
+        continue
+      inc i
+      continue
     if escaped:
       escaped = false
     elif c == '\\' and quote != '\0':
       escaped = true
     elif quote != '\0':
       if c == quote: quote = '\0'
-    elif c in {'"', '\''}:
+    elif c == '"':
+      if i + 2 < s.len and s[i + 1] == '"' and s[i + 2] == '"':
+        tripleState = true
+        i += 3
+        continue
+      quote = c
+    elif c == '\'':
       quote = c
     elif c == '#':
       return s[0..<i].strip(leading = false)
+    inc i
   s
 
-proc headerLine(raw: string, number: int): SourceLine =
+proc headerLine(raw: string, number: int, tripleState: var bool): SourceLine =
   ## Tabs are rejected only in header indentation (kongue(5), manifest mode);
   ## function bodies keep ordinary Kongue whitespace rules.
   var indent = 0
@@ -47,7 +65,7 @@ proc headerLine(raw: string, number: int): SourceLine =
       manifestError("tabs are not allowed in manifest indentation", number, indent + 1)
     inc indent
   SourceLine(number: number, indent: indent,
-    text: stripComment(raw[indent..^1]).strip())
+    text: stripComment(raw[indent..^1], tripleState).strip())
 
 proc unescapeQuoted(s: string, line: int): string =
   if s.len < 2 or s[0] notin {'"', '\''} or s[^1] != s[0]:
@@ -176,8 +194,40 @@ proc parseBlock(lines: seq[SourceLine], pos: var int, indent: int): HeaderValue 
   if lines[pos].text.startsWith("-"): parseList(lines, pos, indent)
   else: parseMap(lines, pos, indent)
 
+proc headerBrace(text: string): int =
+  ## Index of the `{` that opens a function block, or -1. A brace inside a
+  ## quoted string or a `${...}` reference is part of a header value, not the
+  ## start of a function.
+  var quote = '\0'
+  var escaped = false
+  var i = 0
+  while i < text.len:
+    let c = text[i]
+    if escaped:
+      escaped = false
+    elif quote != '\0':
+      if c == '\\': escaped = true
+      elif c == quote: quote = '\0'
+    elif c in {'"', '\''}:
+      quote = c
+    elif c == '{':
+      if i > 0 and text[i - 1] == '$':
+        # `${...}`: skip to the matching brace.
+        var depth = 0
+        while i < text.len:
+          if text[i] == '{': inc depth
+          elif text[i] == '}':
+            dec depth
+            if depth == 0: break
+          inc i
+        if i >= text.len: return -1
+      else:
+        return i
+    i += 1
+  -1
+
 proc functionStart(text: string): bool =
-  let brace = text.find('{')
+  let brace = headerBrace(text)
   if brace < 0: return false
   let prefix = text[0..<brace].strip()
   if prefix.startsWith("func "): return true
@@ -187,10 +237,55 @@ proc functionStart(text: string): bool =
 proc scanManifestCalls(input: string): seq[ManifestCall] =
   ## Validate expression calls structurally and retain each quoted argument.
   ## This intentionally scans source before interpolation; values cannot add argv.
+  ## Strings and comments are tracked so a `#` or `${` inside a triple-quoted
+  ## body is still visible to the call validator, while a `${` in a comment is
+  ## not. Only a `${` in call-name position is a computed-name error.
   var i = 0
   var line = 1
+  var quote = '\0'
+  var tripleQuote = false
+  var escaped = false
+
   while i + 1 < input.len:
     if input[i] == '\n': inc line
+
+    if tripleQuote:
+      if input[i] == '"' and i + 2 < input.len and input[i + 1] == '"' and
+          input[i + 2] == '"':
+        tripleQuote = false
+        i += 3
+        continue
+    elif quote != '\0':
+      if escaped:
+        # An escaped character is string text: never re-examine it as `${`.
+        escaped = false
+        inc i
+        continue
+      elif input[i] == '\\':
+        escaped = true
+        inc i
+        continue
+      elif input[i] == quote:
+        quote = '\0'
+        inc i
+        continue
+    elif input[i] == '#':
+      # A reference in a comment is text: nothing in it is a call to validate.
+      while i < input.len and input[i] != '\n': inc i
+      continue
+    elif input[i] == '"':
+      if i + 2 < input.len and input[i + 1] == '"' and input[i + 2] == '"':
+        tripleQuote = true
+        i += 3
+        continue
+      quote = '"'
+      inc i
+      continue
+    elif input[i] == '\'':
+      quote = '\''
+      inc i
+      continue
+
     if input[i] == '$' and input[i + 1] == '{':
       let callLine = line
       i += 2
@@ -216,20 +311,20 @@ proc scanManifestCalls(input: string): seq[ManifestCall] =
           if i >= input.len or (input[i] notin {'"', '\''} and not escapedQuote):
             manifestError("expression call arguments must be quoted strings", callLine)
           if escapedQuote: inc i
-          let quote = input[i]; inc i
+          let argQuote = input[i]; inc i
           var arg = ""
           var closed = false
           while i < input.len and input[i] != '\n':
             if escapedQuote:
-              if input[i] == '\\' and i + 1 < input.len and input[i + 1] == quote:
+              if input[i] == '\\' and i + 1 < input.len and input[i + 1] == argQuote:
                 i += 2; closed = true; break
               if input[i] == '\\' and i + 1 < input.len and input[i + 1] == '\\':
                 arg.add '\\'; i += 2; continue
-              if input[i] == quote:
+              if input[i] == argQuote:
                 manifestError("unescaped quote inside an escaped expression argument", callLine)
               arg.add input[i]; inc i
             else:
-              if input[i] == quote:
+              if input[i] == argQuote:
                 inc i; closed = true; break
               if input[i] == '\\' and i + 1 < input.len:
                 arg.add input[i]; inc i
@@ -241,10 +336,17 @@ proc scanManifestCalls(input: string): seq[ManifestCall] =
           elif i < input.len and input[i] == ')': inc i; break
           else: manifestError("expected ',' or ')' in expression call", callLine)
         result.add ManifestCall(name: name, args: args, line: callLine)
-      while i < input.len and input[i] != '}':
-        if input[i] == '$' and i + 1 < input.len and input[i + 1] == '{':
-          manifestError("computed expression names are not allowed", callLine)
+      # Skip to the `}` closing this reference. Braces nest, so an index like
+      # `${v[${i}]}` is legal; only the call-name position above rejects `${`.
+      var depth = 1
+      while i < input.len and depth > 0:
+        if input[i] == '{': inc depth
+        elif input[i] == '}': dec depth
+        if input[i] == '\n': inc line
         inc i
+      if depth > 0:
+        manifestError("unterminated ${...} expression", callLine)
+      continue
     inc i
 
 proc validateManifestFunctions(parsed: ParsedScript) =
@@ -273,15 +375,17 @@ proc validateManifestFunctions(parsed: ParsedScript) =
 
 proc parseManifest*(input: string): ParsedScript =
   ## Parse a strict manifest without evaluating or interpolating its header.
+  rejectMarkerBytes(input, "manifest")
   let all = input.splitLines()
   var headerLines: seq[SourceLine]
   var bodyStart = all.len + 1
+  var tripleState = false
   for i, raw in all:
     if raw.len > 0 and raw[0] notin {' ', '\t'} and
-        functionStart(stripComment(raw).strip()):
+        functionStart(stripComment(raw, tripleState).strip()):
       bodyStart = i + 1
       break
-    let ln = headerLine(raw, i + 1)
+    let ln = headerLine(raw, i + 1, tripleState)
     if ln.text.len > 0: headerLines.add ln
   if headerLines.len == 0: manifestError("manifest header is empty", 1)
   if headerLines[0].indent != 0:

@@ -69,7 +69,9 @@ proc markHistoryBarrier*(root, reason: string) =
   defer: release(historyBarrierLock)
   let path = currentHistoryPath(root)
   if path.len == 0:
-    raise newException(IOError, "untracked mutation requires a live history session")
+    # No session: the caller opted out of history (keepTransaction), so there
+    # is no record to protect.
+    return
   var data = parseJson(readFile(path / "pending.json"))
   if data.hasKey("reason") and data["reason"].getStr().len > 0: return
   data["reason"] = %reason

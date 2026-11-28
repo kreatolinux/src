@@ -1,6 +1,6 @@
 ## Persistent enabled-core marker storage.
 import std/[algorithm, os, posix, sets, strutils, tables]
-import ../manifest/discovery
+import ../manifest/[discovery, modes]
 import jumpstartcore/[errors, names]
 export errors
 
@@ -17,10 +17,18 @@ type
   EnabledState* = object
     initialized*: bool
     enabled*: seq[string]
+    userDefaultError*: string
+      ## Set when the site default directory was consulted and is invalid:
+      ## the effective set fell back to {serviceHandler}. Callers report it.
   StatePaths* = object
     enabledDir*: string
     lockFile*: string
     trustedUid*: Uid
+    userDefaultEnabledDir*: string
+      ## User mode only (empty in system mode): the site default enabled set,
+      ## /etc/jumpstart/users/cores/enabled.
+    userDefaultOwner*: Uid
+      ## Required owner of that directory and its markers: root in production.
   StateInvariant* = proc(enabled: seq[string]) {.closure.}
   StateError* = object of CoreError
     ## `code` is E_STATE, E_PERMISSION, E_NAME, E_NOT_FOUND, E_DELEGATION, or
@@ -80,10 +88,72 @@ proc checkTrustedDirectory*(path: string; trustedUid: Uid; required = false) =
     stateFail(ecPermission, "not a directory: " & path)
   validateOwned(st, path, trustedUid)
 
+proc statePathsFor*(paths: CorePaths; trustedUid: Uid;
+                    userDefaultOwner = Uid(0)): StatePaths =
+  ## The one StatePaths constructor of the daemon and jumpctl, so both read
+  ## the same effective enabled set.
+  StatePaths(enabledDir: paths.enabledRoot, lockFile: paths.stateLock,
+    trustedUid: trustedUid,
+    userDefaultEnabledDir: if paths.mode == cmUser: paths.userDefaultEnabledRoot else: "",
+    userDefaultOwner: userDefaultOwner)
+
+proc readUserDefaults*(dir: string; owner: Uid): seq[string] =
+  ## The site default enabled cores of user daemons. `dir` holds empty marker
+  ## files like the system enabled directory; the directory and every marker
+  ## must be owned by `owner` (root) and not group/other writable, and markers
+  ## must be regular empty files with valid core names. An absent directory
+  ## yields no names; an invalid one raises StateError (or OSError).
+  var dst: Stat
+  if lstat(dir.cstring, dst) != 0:
+    if errno == ENOENT: return @[]
+    raiseOSError(osLastError(), dir)
+  if S_ISLNK(dst.st_mode) or not S_ISDIR(dst.st_mode):
+    stateFail(ecPermission, "not a directory: " & dir)
+  if dst.st_uid != owner: stateFail(ecPermission, "untrusted owner: " & dir)
+  if (dst.st_mode and Mode(0o022)) != 0:
+    stateFail(ecPermission, "group/other writable: " & dir)
+  for kind, path in walkDir(dir, relative = false, checkDir = true):
+    let name = extractFilename(path)
+    var st: Stat
+    if lstat(path.cstring, st) != 0:
+      if errno == ENOENT: continue
+      raiseOSError(osLastError(), path)
+    if name != "serviceHandler" and not validCoreName(name):
+      stateFail("invalid marker name: " & name)
+    if S_ISLNK(st.st_mode) or not S_ISREG(st.st_mode):
+      stateFail("marker is not a regular file: " & name)
+    if st.st_uid != owner: stateFail(ecPermission, "untrusted owner: " & path)
+    if (st.st_mode and Mode(0o022)) != 0:
+      stateFail(ecPermission, "group/other writable: " & path)
+    if st.st_size != 0: stateFail("non-empty marker: " & name)
+    result.add(name)
+  result.sort(system.cmp[string])
+
+proc uninitializedState(paths: StatePaths): EnabledState =
+  ## An absent enabled directory means {serviceHandler}.
+  ##
+  ## In user mode (`userDefaultEnabledDir` set) an uninitialized user's
+  ## effective set is {serviceHandler} plus the markers of the site
+  ## directory /etc/jumpstart/users/cores/enabled, so every user daemon
+  ## loads e.g. the systemd compatibility core. An absent or invalid site
+  ## directory leaves exactly {serviceHandler}; a user's own initialized
+  ## state wins.
+  result = EnabledState(initialized: false, enabled: @["serviceHandler"])
+  if paths.userDefaultEnabledDir.len == 0: return
+  try:
+    for name in readUserDefaults(paths.userDefaultEnabledDir, paths.userDefaultOwner):
+      if name notin result.enabled: result.enabled.add name
+    result.enabled.sort(system.cmp[string])
+  except CatchableError as e:
+    result.enabled = @["serviceHandler"]
+    result.userDefaultError = "site default enabled cores " &
+      paths.userDefaultEnabledDir & " ignored: " & e.msg
+
 proc readEnabledState*(paths: StatePaths): EnabledState =
   ## Returns the compatibility default without creating anything when the
-  ## enabled directory, or any of its parents, is absent (§9.2).
-  let uninitialized = EnabledState(initialized: false, enabled: @["serviceHandler"])
+  ## enabled directory, or any of its parents, is absent (in user mode
+  ## extended by the site defaults, see `uninitializedState`).
+  template uninitialized: EnabledState = uninitializedState(paths)
   let parent = parentDir(paths.enabledDir)
   var pst: Stat
   if lstat(parent.cstring, pst) != 0:

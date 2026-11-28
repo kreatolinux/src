@@ -6,6 +6,9 @@ import std/strutils
 import std/options
 import std/posix
 import norm/[model, sqlite]
+from db_connector/sqlite3 import SQLITE_BUSY, SQLITE_LOCKED, SQLITE_READONLY, errcode
+import std/[sets, tables]
+import fileowners
 
 # Coordinate live SQLite readers with exclusive package mutation/recovery.
 proc hasPendingHistoryRestore*(): bool =
@@ -124,6 +127,12 @@ proc closeDb*() =
     inTransaction = false
   releaseLiveDatabaseGuard()
 
+proc deferIndexOnError*(code: int32): bool =
+  ## Only lock contention or a genuinely read-only database can justify
+  ## continuing without indexes. Corruption, I/O failures, a full disk and
+  ## schema errors must abort the open rather than look like a slow root.
+  code == SQLITE_BUSY or code == SQLITE_LOCKED or code == SQLITE_READONLY
+
 proc rootCheck(root: string) =
   # The shared lease excludes restore intent publication for this connection.
   if connOn and currentRoot != root:
@@ -172,6 +181,35 @@ proc rootCheck(root: string) =
     except DbError:
       debug "Adding missing 'license' column to Package table"
       kpkgDb.exec(sql"ALTER TABLE Package ADD COLUMN license TEXT NOT NULL DEFAULT ''")
+
+  # File has one row per installed path (120k+ on a desktop rootfs). Without
+  # these indexes every owner lookup (getFile, isAuthoritativeFileOwner) and
+  # every per-package file listing is a full table scan.
+  var skippedIndexes: seq[string]
+  for entry in [(name: "File_path",
+          stmt: sql"CREATE INDEX IF NOT EXISTS File_path ON File(path)"),
+      (name: "File_package",
+          stmt: sql"CREATE INDEX IF NOT EXISTS File_package ON File(package)"),
+      (name: "Package_name",
+          stmt: sql"CREATE INDEX IF NOT EXISTS Package_name ON Package(name)")]:
+    try:
+      # An existing index needs no write, so a read-only root or a busy database
+      # does not cost a write lock on every open.
+      let existing = kpkgDb.getAllRows(
+          sql"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+          entry.name)
+      if existing.len > 0:
+        continue
+      kpkgDb.exec(entry.stmt)
+    except DbError as e:
+      let code = errcode(kpkgDb)
+      if not deferIndexOnError(code):
+        raise newException(IOError, "cannot ensure database index " &
+            entry.name & " (sqlite code " & $code & "): " & e.msg)
+      skippedIndexes.add(entry.name)
+  if skippedIndexes.len > 0:
+    info "could not create the database index(es) " & skippedIndexes.join(", ") &
+        "; package file lookups stay slow"
   initialized = true
 
 
@@ -269,7 +307,8 @@ proc newFile*(path, checksum: string, package: Package, root: string) =
   var res = newFileInternal(path, checksum, package)
   kpkgDb.insert(res)
 
-proc pkgSumstoSQL*(file: string, package: Package, root: string) =
+proc pkgSumstoSQL*(file: string, package: Package, root: string,
+                   skip: HashSet[string] = initHashSet[string]()) =
   # Converts pkgSums.ini into SQL
   #
   # pkgsums.ini is the transport format into the database: its entries
@@ -280,6 +319,10 @@ proc pkgSumstoSQL*(file: string, package: Package, root: string) =
           "pkgsums.ini", "pkgInfo.ini"]
   for line in lines file:
     let splittedLine = line.split("=")
+    # Entries the installer declined to write (see fileowners.planOwnership)
+    # must not be registered either: another package still owns those files.
+    if skip.len > 0 and splittedLine[0].replace("\"", "") in skip:
+      continue
     if splittedLine.len != 2:
       if splittedLine[0] in archiveMeta:
         continue
@@ -435,6 +478,10 @@ proc refreshPackageChecksums*(packageName, root: string) =
   let package = getPackage(packageName, root)
   rootCheck(root)
   for file in getFilesPackage(package, root):
+    # A checksum-less row is a symlink/dir entry. If a regular file sits
+    # there now, another package owns it (alias collision).
+    if file.blake2Checksum.len == 0:
+      continue
     let relative = file.path.replace("\"", "")
     let fullPath = root & "/" & relative
     if fileExists(fullPath) and not symlinkExists(fullPath):
@@ -579,3 +626,24 @@ proc snapshotPackageVersions*(path: string): seq[tuple[name, version, release,
   defer: close(db)
   for row in db.getAllRows(sql"SELECT name, version, release, epoch FROM Package ORDER BY name"):
     result.add((row[0].s, row[1].s, row[2].s, row[3].s))
+
+
+proc loadOwnerIndex*(root: string): OwnerIndex =
+  ## Every File row in `root` (directory rows included; they look like
+  ## symlink rows because neither has a checksum), keyed by unquoted path.
+  rootCheck(root)
+  result = initTable[string, seq[FileOwner]]()
+  for row in kpkgDb.getAllRows(sql"""SELECT f.path, f.blake2Checksum,
+      p.name, p.id FROM File f JOIN Package p ON p.id = f.package"""):
+    let path = stripQuotes(row[0].s)
+    let owner: FileOwner = (name: row[2].s, id: row[3].i,
+        isLink: row[1].s.len == 0)
+    result.mgetOrPut(path, @[]).add(owner)
+
+proc dropFileOwnership*(drops: seq[OwnershipDrop], root: string) =
+  ## Delete other packages' rows for files the installing package took over.
+  ## Call inside the install's database transaction.
+  rootCheck(root)
+  for d in drops:
+    kpkgDb.exec(sql"DELETE FROM File WHERE package = ? AND (path = ? OR path = ?)",
+        d.owner.id, "\"" & d.path & "\"", d.path)

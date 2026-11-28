@@ -42,6 +42,134 @@ type
         path*: string
         isParsed*: bool
 
+proc resolveMacroArgs*(ctx: ExecutionContext, args: seq[string]): seq[string] =
+    ## Resolve the arguments of a `macro` statement before the macro turns them
+    ## into shell words.
+    ##
+    ## Macro arguments are Kongue text, not shell text: `${extraArgs}` must
+    ## become the value of the recipe's `extraArgs`, and an argument naming
+    ## something the recipe never defines disappears (polkit only sets
+    ## `extraArgs` when systemctl exists). An unknown name resolves to the empty
+    ## string, NOT the shell mode used for `exec`
+    ## (kongue/builtins.resolveVariables), where an unknown name is left for the
+    ## shell.
+    result = @[]
+    for arg in args:
+        let resolved = stripQuotes(ctx.resolveVariables(arg))
+        if resolved.len > 0:
+            result.add(resolved)
+
+proc configureHookRoot*(ctx: Run3Context, root: string) =
+  ## Package hooks (pre/post install/upgrade) are written for the system they
+  ## run on: `getent group gdm || groupadd gdm`, `chown /var/lib/gdm`,
+  ## `systemctl preset`. Installing into another root (krep rootfs, `kpkg
+  ## install --root=...`) must run them inside that root, or they silently
+  ## change the build host. With a shell present they run in a bwrap sandbox
+  ## rooted there with ROOT=/; without one the caller must defer or reject the
+  ## hook (see installcmd.requireHookRoot).
+  let target = if root.len == 0: "/" else: root
+  var isHost = false
+  try:
+    isHost = expandFilename(target) == "/"
+  except OSError:
+    isHost = false
+  if isHost:
+    return
+  if fileExists(target & "/bin/sh") or symlinkExists(target & "/bin/sh"):
+    ctx.passthrough = false
+    ctx.sandboxPath = target
+    ctx.asRoot = true
+    ctx.remount = false
+    ctx.destDir = "/"
+    ctx.buildRoot = "/"
+    ctx.builtinEnv("ROOT", "/")
+    ctx.builtinEnv("DESTDIR", "/")
+  else:
+    logging.warn "no /bin/sh in " & target & " yet: package hooks must be deferred or rejected"
+
+
+proc confinementRoots(ctx: Run3Context): seq[string] =
+  ## Host paths a run3 `write`/`append` may address directly. In sandbox mode
+  ## buildRoot/destDir are logical paths inside the target (often literally
+  ## "/"), so they must never become host allowlist roots.
+  result = @[]
+  var candidates = @[ctx.srcDir, ctx.sandboxPath, ctx.buildRoot, ctx.destDir]
+  if ctx.passthrough: candidates.add(ctx.currentDir)
+  for candidate in candidates:
+    if candidate.len == 0: continue
+    let root = normalizedPath(absolutePath(candidate))
+    # A logical "/" inside a sandbox is not a host confinement root.
+    if root == "/": continue
+    if root notin result: result.add(root)
+
+proc pathWithin(path, root: string): bool =
+  let target = normalizedPath(absolutePath(path))
+  let base = normalizedPath(absolutePath(root))
+  result = target == base or
+      target.startsWith(base.strip(leading = false, trailing = true, chars = {'/'}) & "/")
+
+proc run3ConfinedFile(ctx: ExecutionContext, requested, content: string,
+    appending: bool): int =
+  ## Host implementation of Kongue's write/append hooks. Never touch a path
+  ## outside the context's roots; when not passing through, absolute paths
+  ## are interpreted inside the sandbox root.
+  let runctx = Run3Context(ctx)
+  if requested.len == 0 or '\0' in requested:
+    return 1
+  # Lexical escapes are rejected even if a later normalization would land
+  # back inside a root; a recipe must not rely on `..` traversal.
+  for part in requested.split('/'):
+    if part == "..": return 1
+  let roots = confinementRoots(runctx)
+  var target = requested
+  if isAbsolute(requested):
+    var directlyAllowed = false
+    for root in roots:
+      if pathWithin(requested, root):
+        directlyAllowed = true
+        break
+    if not directlyAllowed:
+      if runctx.passthrough or runctx.sandboxPath.len == 0 or
+          runctx.sandboxPath == "/":
+        return 1
+      # `/usr/lib/x` means `<sandbox>/usr/lib/x`, never the host file.
+      target = runctx.sandboxPath / requested.strip(leading = true,
+          chars = {'/'})
+  elif not runctx.passthrough and runctx.sandboxPath.len > 0 and
+      runctx.sandboxPath != "/":
+    # Inside a configured hook root even relative paths are target-relative.
+    target = runctx.sandboxPath / requested
+  else:
+    target = runctx.currentDir / requested
+  target = normalizedPath(absolutePath(target))
+  var allowed = false
+  for root in roots:
+    if pathWithin(target, root):
+      allowed = true
+      break
+  if not allowed: return 1
+  # Refuse symlinked destinations and symlinked ancestors below a trust root;
+  # the ancestor walk stops at the boundary so platform symlinks such as
+  # /tmp -> /private/tmp do not reject every build.
+  if symlinkExists(target): return 1
+  var ancestor = parentDir(target)
+  while ancestor.len > 0 and ancestor notin roots:
+    if symlinkExists(ancestor): return 1
+    let parent = parentDir(ancestor)
+    if parent == ancestor: break
+    ancestor = parent
+  try:
+    if appending and fileExists(target):
+      let f = open(target, fmAppend)
+      defer: f.close()
+      f.write(content)
+    else:
+      writeFile(target, content)
+  except CatchableError as e:
+    logging.error "run3 file hook rejected " & requested & ": " & e.msg
+    return 1
+  0
+
 proc initRun3Context*(destDir: string = "", srcDir: string = "",
         buildRoot: string = "", packageName: string = ""): Run3Context =
     ## Initialize a new Run3 execution context with kpkg-specific defaults
@@ -73,6 +201,14 @@ proc initRun3Context*(destDir: string = "", srcDir: string = "",
     result.remount = false
     result.asRoot = false
 
+    # Recipe commands are shell text: a `$name` the recipe does not define is
+    # left for the shell to expand instead of becoming an empty string (`sh -c
+    # 'X=1 && echo "$X"'`, `for f in ...; do ... $f`, awk's `$1`). Kongue
+    # variables, kpkg's own variables and the host environment still resolve
+    # (see kongue/builtins.resolveVariables). jumpstart's manifest mode keeps
+    # the strict unknown -> empty semantics of kongue(5) MANIFEST MODE.
+    result.shellVariables = true
+
     # Set up kpkg execution hook for sandboxed execution
     result.execHook = proc(ctx: ExecutionContext, command: string,
             silent: bool): tuple[output: string, exitCode: int] =
@@ -85,7 +221,14 @@ proc initRun3Context*(destDir: string = "", srcDir: string = "",
 
     # Set up macro hook for kpkg macros
     result.macroHook = proc(ctx: ExecutionContext, name: string, args: seq[string]): int =
-        return run3macros.executeMacro(ctx, name, args)
+        return run3macros.executeMacro(ctx, name, resolveMacroArgs(ctx, args))
+
+    # Confine Kongue's builtin write/append to the build and sandbox roots.
+    # Without these hooks a recipe can write any host path its user can reach.
+    result.writeHook = proc(ctx: ExecutionContext, path, content: string): int =
+        run3ConfinedFile(ctx, path, content, false)
+    result.appendHook = proc(ctx: ExecutionContext, path, content: string): int =
+        run3ConfinedFile(ctx, path, content, true)
 
 # Wire up Kongue logging to kpkg logging
 kongueUtils.debugProc = proc(msg: string) = logging.debug(msg)
@@ -287,7 +430,14 @@ proc substituteVariables*(rf: Run3File, value: string): string =
     ## Substitute $variable and ${variable} references in a string
     ## Substitutes all variables defined in the runfile
     ## Handles complex expressions like ${version.split('.')[0:2].join('.')}
-    rf.substituteVariablesWithTable(rf.getAllVariablesRaw(), value)
+    ##
+    ## The result is package metadata (a name, a version, a source URL), so the
+    ## ``\\$`` escape marker is restored here: the header accessors below funnel
+    ## through this proc and never call ``resolveVariables``, which normally
+    ## restores it. Without this, a ``\\$`` in a description or source URL would
+    ## reach the caller as a literal 0x01 byte.
+    kongueUtils.restoreEscapedDollars(
+        rf.substituteVariablesWithTable(rf.getAllVariablesRaw(), value))
 
 proc getVariable*(rf: Run3File, name: string): string =
     ## Get a variable value from the parsed runfile (with substitution)
@@ -404,8 +554,23 @@ proc getAllCustomFunctions*(rf: Run3File): seq[string] =
             result.add(funcNode.customFuncName)
 
 proc getAllVariables*(rf: Run3File): Table[string, VarValue] =
-    ## Get all variables as a table, without substitution on values themselves (returns raw structure)
-    return rf.getAllVariablesRaw()
+    ## Get all variables as a table, without substitution on values themselves
+    ## (returns raw structure).
+    ##
+    ## The ``\\$`` escape marker is still restored: a caller that uses a value
+    ## without ``substituteVariables`` (krep's autoupdater, runparser's
+    ## optdepends) would otherwise carry a literal 0x01 byte into a description
+    ## or a download URL.
+    result = rf.getAllVariablesRaw()
+    for key, value in result.mpairs:
+        case value.kind
+        of vvkString:
+            value.strVal = kongueUtils.restoreEscapedDollars(value.strVal)
+        of vvkList:
+            for item in value.listVal.mitems:
+                item = kongueUtils.restoreEscapedDollars(item)
+        of vvkObject:
+            discard
 
 # Convenience procs for common runfile variables
 
@@ -430,16 +595,22 @@ proc getSources*(rf: Run3File): seq[string] =
     rf.getListVariable("sources")
 
 proc getSourcesRaw*(rf: Run3File): seq[string] =
-    ## Get the raw package sources without variable substitution
-    rf.getListVariableRaw("sources")
+    ## Get the raw package sources without variable substitution.
+    ##
+    ## ``\\$`` is still restored (see getAllVariables): the autoupdater feeds
+    ## these strings to a URL fetcher, where a 0x01 marker breaks the URL.
+    result = @[]
+    for item in rf.getListVariableRaw("sources"):
+        result.add(kongueUtils.restoreEscapedDollars(item))
 
 proc substituteVariablesWithVersion*(rf: Run3File, value: string,
         newVersion: string): string =
     ## Substitute variables in a string, but override the version variable with newVersion
     ## This is useful for autoupdating source URLs with a new version
-    var modifiedVars = rf.getAllVariablesRaw()
+    var modifiedVars = rf.getAllVariables()
     modifiedVars["version"] = newStringValue(newVersion)
-    rf.substituteVariablesWithTable(modifiedVars, value)
+    kongueUtils.restoreEscapedDollars(
+        rf.substituteVariablesWithTable(modifiedVars, value))
 
 proc getSourcesWithVersion*(rf: Run3File, newVersion: string): seq[string] =
     ## Get the package sources with a different version substituted

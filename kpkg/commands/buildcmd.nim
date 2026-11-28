@@ -3,12 +3,15 @@ import os
 import sets
 import tables
 import strutils
+import sequtils
+import times
 import installcmd
 import ../modules/sqlite
 import ../../common/logging
 import ../modules/config
 import ../modules/lockfile
 import ../modules/runparser
+import ../modules/arch
 import ../modules/dephandler
 import ../modules/commonTasks
 import ../modules/commonPaths
@@ -24,6 +27,7 @@ import ../modules/builder/environment
 import ../modules/builder/sandbox
 import ../modules/builder/commitctx
 import ../modules/builder/soname
+import ../modules/builder/pendingInstalls
 import ../modules/telemetry/main as telemetry
 
 proc formatCycleDisplay(cyclePath: seq[string]): string =
@@ -32,6 +36,90 @@ proc formatCycleDisplay(cyclePath: seq[string]): string =
     return cyclePath.join(" <-> ")
   else:
     return cyclePath.join(" -> ")
+
+proc pendingHooks(deferPostInstall: bool,
+        rebuildable: proc(package: string): bool = nil): PendingHooks =
+  ## Real operations the deferred install completion needs.
+  PendingHooks(
+    installedVersion: proc(package, root: string): string =
+      if packageExists(package, root): getPackage(package, root).version
+      else: "",
+    recipePresent: proc(package: string): bool = findPkgRepo(package) != "",
+    rebuildable: rebuildable,
+    archiveUsable: proc(entry: PendingInstall): bool =
+      return archiveUsable(entry.archive),
+    installPackage: proc(entry: PendingInstall): bool =
+      let repo = findPkgRepo(entry.package)
+      if repo.len == 0:
+        error "cannot install deferred " & entry.package & ": no recipe"
+        return false
+      # Only an existing install takes the upgrade hooks; a deferred install
+      # into a root that never had the package is a fresh install.
+      let upgrade = packageExists(entry.package, entry.root)
+      try:
+        # keepTransaction raises instead of exiting: an exit in the middle of
+        # an install leaves a history marker that refuses every later run.
+        installPkg(repo, entry.package, entry.root, manualInstallList = @[],
+            kTarget = entry.kTarget, isUpgrade = upgrade,
+            version = entry.version, tarballPath = entry.archive,
+            ignorePostInstall = true, deferPostInstall = deferPostInstall,
+            targetArch = archNameFromTarget(entry.kTarget),
+            keepTransaction = true)
+        return true
+      except CatchableError:
+        error "could not complete deferred install of " & entry.package & ": " &
+            getCurrentExceptionMsg()
+        return false,
+    affectedConsumers: proc(entry: PendingInstall): seq[string] =
+      # Packages that still need a SONAME the deferred build drops must be
+      # rebuilt against it, or they stop working once it is installed. The scan
+      # starts from the record and the installed packages that depend on the
+      # provider, so it reads only those instead of the whole root.
+      if entry.sonames.len == 0:
+        return @[]
+      var candidates = entry.consumers
+      try:
+        for package in getListPackages(entry.root):
+          if package == entry.package or package in candidates:
+            continue
+          if entry.package in getPackage(package, entry.root).deps.split("!!k!!"):
+            candidates.add(package)
+      except CatchableError:
+        debug "could not list the installed dependents of " & entry.package
+      return runtimeDependentsAmong(candidates, entry.root, entry.sonames)
+  )
+
+proc manualInstallList*(packages, forcedRebuilds: seq[string]): seq[string] =
+  ## Exact manual-install list: requested packages plus deferred consumer
+  ## rebuilds. Kept separate so the list can be regression-tested directly.
+  result = @[]
+  for package in packages:
+    if package notin result: result.add(package)
+  for consumer in forcedRebuilds:
+    if consumer notin result: result.add(consumer)
+
+proc recordDeferredInstall(cfg: BuildConfig, pkg: runFile, archive: string) =
+  ## Persist a host install that the SONAME consumer rebuild defers.
+  let entry = PendingInstall(package: cfg.actualPackage,
+      version: pkg.versionString, kTarget: cfg.kTarget,
+      root: canonicalRoot(cfg.destdir),
+      archive: archive, reason: pendingInstallsReasonSoname,
+      sonames: cfg.removedSonames, consumers: cfg.consumersToRebuild,
+      recordedAt: epochTime())
+  try:
+    upsertPendingInstall(entry)
+    warn "install of " & entry.package & " " & entry.version & " deferred until " &
+        "its consumers are rebuilt; the next kpkg run completes it if this " &
+        "one stops first"
+  except CatchableError:
+    error "could not record the deferred install of " & entry.package & ": " &
+        getCurrentExceptionMsg()
+
+proc reportDeferredPlan(plan: PendingPlan) =
+  ## Say what is still deferred after a plan or completion step.
+  let summary = pendingSummary(plan)
+  if summary.len > 0:
+    warn "deferred installs still pending: " & summary
 
 proc builderImpl(cfg: var BuildConfig): bool =
   ## Builds a package using the provided configuration.
@@ -149,8 +237,11 @@ proc builderImpl(cfg: var BuildConfig): bool =
   # upgrades on a live system) would requeue big packages like gcc for every
   # library whose soname differs from nothing.
   if not cfg.noSandbox and not cfg.dontInstall and not cfg.isBootstrap:
-    if hasSonameChanged(kpkgBuildRoot, cfg.actualPackage, cfg.actualRoot):
+    let removedSonames = getRemovedSonames(kpkgBuildRoot, cfg.actualPackage,
+        cfg.actualRoot)
+    if removedSonames.len > 0:
       cfg.sonameChanged = true
+      cfg.removedSonames = removedSonames
       # Save CWD and change to repo root so getRuntimeDependents' dirExists check works
       let oldCwd = getCurrentDir()
       setCurrentDir(cfg.repo)
@@ -159,7 +250,7 @@ proc builderImpl(cfg: var BuildConfig): bool =
         if consumer notin cfg.consumersToRebuild:
           cfg.consumersToRebuild.add(consumer)
       for consumer in getElfRuntimeDependents(@[cfg.actualPackage],
-          cfg.actualRoot):
+          cfg.actualRoot, removedSonames):
         if consumer notin cfg.consumersToRebuild:
           cfg.consumersToRebuild.add(consumer)
       cfg.consumersToRebuild = orderSonameConsumers(cfg.consumersToRebuild,
@@ -213,6 +304,12 @@ proc builderImpl(cfg: var BuildConfig): bool =
     finalizePackageDeps(cfg.actualPackage, state.pkg, cfg.kTarget,
             outputPath = finalTarball, useBootstrapDeps = cfg.isBootstrap)
 
+    # The consumer rebuild holds this install back, so it is the one install a
+    # stopped run loses. Record it while the archive exists.
+    if cfg.sonameChanged and cfg.skipHostInstall and not cfg.dontInstall and
+        cfg.kTarget == kpkgTarget(cfg.destdir):
+      recordDeferredInstall(cfg, state.pkg, finalTarball)
+
   finally:
     removeFile(tempTarball)
 
@@ -251,7 +348,8 @@ proc installPkgWrapper(cfg: InstallConfig) =
              manualInstallList = cfg.manualInstallList,
              disablePkgInfo = cfg.disablePkgInfo,
              ignorePostInstall = cfg.ignorePostInstall,
-             deferPostInstall = cfg.deferPostInstall)
+             deferPostInstall = cfg.deferPostInstall,
+             targetArch = cfg.targetArch)
 
 
 proc build*(no = false, yes = false, root = "/",
@@ -264,7 +362,8 @@ proc build*(no = false, yes = false, root = "/",
                             deferPostInstall = false,
                             bootstrapRootfs = false,
                             binCache = false,
-                            sandboxTarget = ""): int =
+                            sandboxTarget = "",
+                            exclude: seq[string] = @[]): int =
   ## Build and install packages.
   ##
   ## Use package#commit to build a specific repository revision.
@@ -297,12 +396,54 @@ proc build*(no = false, yes = false, root = "/",
     error("please enter a package name")
     quit(1)
 
+  # What this run builds: the request plus the rebuilds a completed deferred
+  # install needs.
+  var requestedPackages = packages
+
   if deferPostInstall:
     warn "postinstall hooks deferred for repair; reinstall affected packages without deferPostInstall after repair"
 
   let fullRootPath = expandFilename(root)
   let init = targetInit(target, fullRootPath)
   let ignoreInit = false
+
+  # Exclude patterns must be known before the plan: a consumer this run is not
+  # allowed to rebuild holds the provider.
+  if exclude.len > 0:
+    addCliExcludePatterns(exclude)
+  let consumerRebuildable = proc(package: string): bool =
+    ## Whether this run may rebuild an installed consumer.
+    let repo = findPkgRepo(package)
+    return repo.len > 0 and not isExcluded(package, lastPathPart(repo))
+
+  # A previous run can have built a provider and stopped before installing it.
+  # Plan that first so this run rebuilds whatever still needs the removed
+  # SONAMEs. Planning also drops settled records from the store; the install
+  # itself happens after the package prompt, so declining changes no root.
+  var deferredPlan: PendingPlan
+  let deferredHooks = pendingHooks(deferPostInstall, consumerRebuildable)
+  if not bootstrap:
+    try:
+      deferredPlan = planPendingInstalls(fullRootPath, deferredHooks,
+          allowInstall = not dontInstall)
+    except CatchableError:
+      warn "could not read the deferred install record: " &
+          getCurrentExceptionMsg()
+    reportDeferredPlan(deferredPlan)
+    if deferredPlan.toInstall.len > 0:
+      var completing: seq[string]
+      for planned in deferredPlan.toInstall:
+        completing.add(planned.entry.package & " " & planned.entry.version)
+        info "deferred install to complete after the package prompt: " &
+            planned.entry.package & " " & planned.entry.version & " into " &
+            planned.entry.root
+      if deferredPlan.rebuild.len > 0:
+        warn "installing " & completing.join(", ") & " before the rebuilds " &
+            "replaces libraries these packages still need until this run " &
+            "rebuilds them: " & deferredPlan.rebuild.join(", ")
+    if deferredPlan.rebuild.len > 0:
+      warn "rebuilding packages that need the removed SONAMEs: " &
+          deferredPlan.rebuild.join(", ")
 
   if bootstrapRootfs:
     if target == "default":
@@ -338,7 +479,25 @@ proc build*(no = false, yes = false, root = "/",
     else:
       debug "bootstrapRootfs: target sandbox profile is already native"
 
-  withCommitContext(packages):
+  # The rebuilds a completed deferred install needs are part of this request:
+  # without them the new provider and the installed consumers disagree.
+  var forcedRebuilds: seq[string]
+  if deferredPlan.rebuild.len > 0 and not bootstrap and not isInstallDir:
+    var requestedNames: seq[string]
+    for pkg in requestedPackages:
+      requestedNames.add(lastPathPart(parsePkgInfo(pkg).name))
+    for consumer in deferredPlan.rebuild:
+      if consumer in requestedNames:
+        continue
+      if not consumerRebuildable(consumer):
+        warn "cannot rebuild " & consumer & (if findPkgRepo(consumer) == "":
+            ": no recipe in the repositories" else: ": excluded")
+        continue
+      requestedPackages.add(consumer)
+      requestedNames.add(consumer)
+      forcedRebuilds.add(consumer)
+
+  withCommitContext(requestedPackages):
     # Build dependency context for resolveBuildOrder
     var depCtx = dependencyContext(
       root: fullRootPath,
@@ -351,12 +510,13 @@ proc build*(no = false, yes = false, root = "/",
       init: init,
       commit: commitCtx.commit,
       commitRepo: commitCtx.commitRepo,
-      headRunfileCache: commitCtx.headRunfileCache
+      headRunfileCache: commitCtx.headRunfileCache,
+      targetArch: archNameFromTarget(target)
     )
 
     # Resolve complete build order (handles dependents, graph rebuild, bootstrap reordering)
     var (deps, depGraph, allDependents, sortResult) = resolveBuildOrder(
-      packages, depCtx, bootstrap, isInstallDir
+      requestedPackages, depCtx, bootstrap, isInstallDir
     )
 
     # Resolve every bootstrap-capable cycle. The graph reports one cycle at a
@@ -430,24 +590,46 @@ proc build*(no = false, yes = false, root = "/",
       depCtx.useBootstrap = false
       depCtx.bootstrapSatisfied = bootstrapSatisfied
       depCtx.bootstrapSatisfiedEdges = bootstrapSatisfiedEdges
-      let finalPackages = finalRetryPackages(packages, bootstrapSeeds)
+      let finalPackages = finalRetryPackages(requestedPackages, bootstrapSeeds)
       (deps, depGraph, allDependents, sortResult) = resolveBuildOrder(
         finalPackages, depCtx, false, isInstallDir
       )
 
-    # Build package list with init variants
-    var p: seq[string]
-    for currentPackage in packages:
-      p = p & currentPackage
+    # Build the exact requested list first, then add init variants. Forced
+    # consumer rebuilds belong to this list even though `packages` omits them.
+    var p = manualInstallList(requestedPackages, forcedRebuilds)
+    var withInit: seq[string]
+    for currentPackage in p:
+      withInit.add(currentPackage)
       if findPkgRepo(currentPackage & "-" & init) != "":
-        p = p & (currentPackage & "-" & init)
+        withInit.add(currentPackage & "-" & init)
+    p = withInit
+
+    # Excludes (kpkg.conf and -e) apply to dependents kpkg schedules for a
+    # rebuild on its own. Requested packages and their build dependencies are
+    # left alone: dropping a dependency would break the build order.
+    block:
+      # Never drop a package the user asked for, even when it is also a
+      # dependent of another requested package.
+      var requested: seq[string]
+      for pkg in requestedPackages: requested.add(lastPathPart(parsePkgInfo(pkg).name))
+      let ex = partitionExcluded(allDependents.filterIt(it notin requested),
+          proc(n: string): string = findPkgRepo(n),
+          proc(n: string): bool = packageExists(n, fullRootPath))
+      let dropped = ex.skipped & ex.missing
+      for n in dropped:
+        info "not rebuilding " & n & ": excluded"
+      if dropped.len > 0:
+        let pruned = pruneExcluded(deps, allDependents, dropped)
+        deps = pruned.deps
+        allDependents = pruned.dependents
 
     # UI prompts
     printReplacesPrompt(deps, fullRootPath, true)
     printReplacesPrompt(p, fullRootPath, isInstallDir = isInstallDir)
 
     if isInstallDir:
-      printPackagesPrompt(deps.join(" "), yes, no, packages,
+      printPackagesPrompt(deps.join(" "), yes, no, requestedPackages,
               dependents = allDependents)
     else:
       printPackagesPrompt(deps.join(" "), yes, no, @[""],
@@ -464,8 +646,25 @@ proc build*(no = false, yes = false, root = "/",
     # Build package paths table for isInstallDir mode
     var pkgPaths = initTable[string, string]()
     if isInstallDir:
-      for pkg in packages:
+      for pkg in requestedPackages:
         pkgPaths[lastPathPart(pkg)] = absolutePath(pkg)
+
+    # Install the archives a previous run left behind now that the user has
+    # accepted this run, so declining the prompt installs nothing.
+    if deferredPlan.toInstall.len > 0:
+      try:
+        let completion = applyPendingInstalls(fullRootPath, deferredPlan,
+            deferredHooks)
+        if completion.failed.len > 0:
+          for entry in completion.failed:
+            warn "could not complete deferred install of " & entry.package &
+                "; it stays recorded"
+          result = 1
+          return
+      except CatchableError as e:
+        error "could not complete the deferred installs: " & e.msg
+        result = 1
+        return
 
     # Get build dependents for cache invalidation
     let gD = getDependents(deps)
@@ -486,7 +685,7 @@ proc build*(no = false, yes = false, root = "/",
       ignorePostInstall = ignorePostInstall,
       deferPostInstall = deferPostInstall,
       manualInstallList = p,
-      ignoreUseCacheIfAvailable = gD,
+      ignoreUseCacheIfAvailable = gD & forcedRebuilds,
       root = root,
       pkgPaths = pkgPaths,
       commit = commitCtx.commit,
@@ -499,3 +698,22 @@ proc build*(no = false, yes = false, root = "/",
     # Build all packages in sandbox
     result = buildAllPackagesInSandbox(deps, depGraph, sandboxCfg,
             builderWrapper, installPkgWrapper)
+
+    # The consumer rebuild this run promised has finished, so a record whose
+    # provider did not reach the root is installed here.
+    if result == 0 and not dontInstall:
+      try:
+        let settled = planPendingInstalls(fullRootPath, deferredHooks,
+            allowInstall = true)
+        if settled.toInstall.len > 0:
+          let completion = applyPendingInstalls(fullRootPath, settled, deferredHooks)
+          if completion.failed.len > 0:
+            for entry in completion.failed:
+              error "could not complete deferred install of " & entry.package
+            result = 1
+            return
+        reportDeferredPlan(settled)
+      except CatchableError as e:
+        error "could not settle the deferred installs: " & e.msg
+        result = 1
+        return

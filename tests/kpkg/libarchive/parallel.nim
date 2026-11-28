@@ -29,8 +29,6 @@ proc extractWorker(task: ExtractTask) {.thread.} =
 
 suite "parallel libarchive extraction":
   test "independent handles extract concurrently without cwd changes":
-    if not isAdmin():
-      skip()
     let base = "/tmp/kpkg-archive-parallel-" & $getpid()
     let source = base & "/source"
     let archive = base & "/fixture.tar.gz"

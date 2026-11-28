@@ -1,5 +1,6 @@
 ## Run with -d:kpkgJournalDir=<an isolated disposable directory>.
 import std/[os, tempfiles, unittest, strutils]
+from db_connector/sqlite3 import SQLITE_BUSY, SQLITE_LOCKED, SQLITE_READONLY, SQLITE_CORRUPT, SQLITE_IOERR, SQLITE_FULL
 import ../../../kpkg/modules/[sqlite, commonPaths]
 
 when kpkgJournalDir == "/var/lib/kpkg/journal":
@@ -44,3 +45,13 @@ suite "SQLite restore isolation":
     writeFile(root / "corrupt.sqlite", repeat('x', 4096))
     expect IOError:
       validateDatabaseSnapshot(root / "corrupt.sqlite")
+
+
+suite "SQLite index error classification":
+  test "only lock and read-only codes permit a slow-index fallback":
+    check deferIndexOnError(SQLITE_BUSY)
+    check deferIndexOnError(SQLITE_LOCKED)
+    check deferIndexOnError(SQLITE_READONLY)
+    check not deferIndexOnError(SQLITE_CORRUPT)
+    check not deferIndexOnError(SQLITE_IOERR)
+    check not deferIndexOnError(SQLITE_FULL)

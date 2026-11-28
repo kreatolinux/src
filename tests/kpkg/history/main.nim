@@ -43,7 +43,8 @@ suite "persistent package history":
       check packageExistsExact("old", root)
       check not packageExistsExact("new", root)
       check listHistory(root)[0].state == "undone"
-      removeFile(tx.journalPath)
+      check not fileExists(tx.journalPath) # Retired once the entry was durable.
+      check loadHistoryArchive(session.path, tx.id).state == tsRolledBack
       removeDir(kpkgBackupDir / tx.id)
 
   test "actions are inferred from old snapshot entries":

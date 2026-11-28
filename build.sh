@@ -119,12 +119,24 @@ stageKrepAssets() {
 		cp -R -P "$srcdir/krep/data/rootfs/overlay" "$dataRoot/rootfs/" \
 			|| err "Staging krep rootfs overlay failed"
 	fi
-	cp -R -P "$srcdir/krep/data/iso/overlay" \
-		"$srcdir/krep/data/iso/grub.cfg" "$dataRoot/iso/" \
+	if [ -d "$srcdir/krep/data/iso/overlay" ]; then
+		cp -R -P "$srcdir/krep/data/iso/overlay" "$dataRoot/iso/" \
+			|| err "Staging krep ISO overlay failed"
+	fi
+	cp -R -P "$srcdir/krep/data/iso/grub.cfg" \
+		"$srcdir/krep/data/iso/grub-kickoff.cfg" "$dataRoot/iso/" \
 		|| err "Staging krep ISO assets failed"
 	if [ -d "$srcdir/krep/data/iso/overlays" ]; then
 		cp -R -P "$srcdir/krep/data/iso/overlays" "$dataRoot/iso/" \
 			|| err "Staging krep init overlays failed"
+	fi
+	if [ -d "$srcdir/krep/data/iso/fragments" ]; then
+		cp -R -P "$srcdir/krep/data/iso/fragments" "$dataRoot/iso/" \
+			|| err "Staging krep overlay fragments failed"
+	fi
+	if [ -d "$srcdir/krep/data/iso/trim" ]; then
+		cp -R -P "$srcdir/krep/data/iso/trim" "$dataRoot/iso/" \
+			|| err "Staging krep trim policies failed"
 	fi
 }
 
@@ -154,6 +166,13 @@ runTests() {
 	echo "Running tests for $project"
 	echo "================================"
 
+	# Private journal and backup dirs: the suite must not touch the host's state.
+	testStateDir="/tmp/kpkg-test-state-$$"
+	if [ "$project" = "kpkg" ]; then
+		rm -rf "$testStateDir"
+		mkdir -p "$testStateDir/journal" "$testStateDir/backup"
+	fi
+
 	testCount=0
 	failCount=0
 
@@ -173,7 +192,9 @@ runTests() {
 		set -- nim c -d:debug
 		case "$project" in
 			kpkg)
-				set -- "$@" -d:ssl -d:run3NoLibArchive -d:kpkgInstallChannelTest
+				set -- "$@" -d:ssl -d:run3NoLibArchive -d:kpkgInstallChannelTest \
+					-d:kpkgJournalDir:"$testStateDir/journal" \
+					-d:kpkgBackupDir:"$testStateDir/backup"
 				;;
 			krep)
 				set -- "$@" -d:ssl -d:run3NoLibArchive
@@ -199,6 +220,8 @@ runTests() {
 		fi
 		testCount=$((testCount + 1))
 	done
+
+	[ -n "$testStateDir" ] && rm -rf "$testStateDir"
 
 	echo ""
 	echo "================================"

@@ -89,6 +89,8 @@ timer sync {
 
 ## OPTIONAL VARIABLES
 * **name**: Name of the unit. If not specified, defaults to the filename without the `.kg` extension.
+* **restart**: Restart policy of the service. `no` (the default) never restarts, `on-failure` restarts only when the main process exits with a non-zero code, `always` restarts after any exit. See **SERVICE RESTARTS** below.
+* **restart_delay**: Time to wait before a restart, in milliseconds. Defaults to 100, at most 60000.
 
 ## REQUIRED FUNCTIONS
 The required function depends on the unit `type`:
@@ -103,7 +105,7 @@ For `multi` type units, at least one named function block is required (e.g., `se
 Arguments of the commands inside function blocks are literal values. A quoted argument such as `from "tmpfs"` is the string between the quotes, with Kongue escapes (`\"`, `\\`, `\n`, `\t`, `\r`) decoded. Bare words and numbers (`interval 3600`, `terminal true`) are taken as written.
 
 ## VALIDATION
-`jumpctl units validate UNIT` and `jumpctl units load` report a missing `description` or `type`, an unknown `type`, a function block in a target, a `simple`, `oneshot`, `mount`, or `timer` unit without exactly one block of its kind, a service without `exec`, a mount without `from`, `to`, or `fstype`, a timer without a positive `interval` or a `service`, duplicate sub-unit names, unknown target members, and target cycles. Parsing stays tolerant for compatibility: a unit with such problems is still loaded, but an unknown `type` is not a valid declaration.
+`jumpctl units validate UNIT` and `jumpctl units load` report a missing `description` or `type`, an unknown `type`, a function block in a target, a `simple`, `oneshot`, `mount`, or `timer` unit without exactly one block of its kind, a service without `exec`, a mount without `from`, `to`, or `fstype`, a timer without a positive `interval` or a `service`, duplicate sub-unit names, unknown target members, target cycles, an unknown `restart` policy or a `restart_delay` that is not a number of milliseconds from 0 to 60000, and a `restart` policy on a unit that has no services (`oneshot`, `mount`, `timer`, and `target`). Parsing stays tolerant for compatibility: a unit with such problems is still loaded, but an unknown `type` is not a valid declaration.
 
 ## OPTIONAL FUNCTIONS
 * **service name**: Defines a named sub-service for `multi` type units. Replace `name` with the sub-service identifier.
@@ -124,7 +126,16 @@ The following commands are available inside `service` blocks, in addition to the
 ## SERVICE PROCESSES
 Service processes start with the environment Jumpstart builds for its mode (in system mode `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` and `LANG=C.UTF-8`), not with init's own environment, in the working directory `/`. When cgroup v2 is available, every process of a native unit runs in the cgroup `cores/serviceHandler/units/UNIT.unit/` below Jumpstart's hierarchy. Without cgroup v2 services run without cgroups.
 
-Stopping a service sends `SIGTERM` to its main process, waits up to 10 seconds, sends `SIGKILL`, and then kills the unit's cgroup, which reaches every remaining process of the service. `jumpctl kill UNIT [--signal S]` signals every process in the unit's cgroup, or only the main process without cgroup v2; it never signals a process group. `jumpctl restart UNIT` is a stop followed by a start. Native services have no reload command.
+Stopping a service sends `SIGTERM` to its main process, waits up to 10 seconds, sends `SIGKILL`, and then kills the unit's cgroup, which reaches every remaining process of the service. `jumpctl kill UNIT [--signal S]` signals every process in the unit's cgroup, or only the main process without cgroup v2; it never signals a process group. `jumpctl restart UNIT` is a stop followed by a start. Native services have no reload command; automatic restarts are governed by the `restart` and `restart_delay` variables (see **SERVICE RESTARTS**).
+
+## SERVICE RESTARTS
+A service is restarted when its main process exits on its own and the `restart` variable allows it: `no` never restarts, `on-failure` restarts only after a non-zero exit code (`128+N` for a process killed by signal `N`), and `always` restarts after every exit.
+
+A requested stop is never followed by a restart. `jumpctl stop`, `jumpctl restart`, a target stop, `unit.deactivate`, and daemon shutdown all end the service for good; only a process that exits by itself is restarted. `jumpctl kill` only sends a signal, so a service it kills is restarted like any other that exits on its own. `oneshot` units are never restarted, and `jumpctl units validate` reports a decfile that asks for it.
+
+The restart waits `restart_delay` milliseconds, 100 by default and at most 60000. The daemon schedules due restarts from its event loop, never from a reaper callback; while a restart waits for `exec_pre` or `exec_post` the loop keeps serving control, session and shutdown requests. `exec_post` is not interrupted: the restart waits until it has finished.
+
+A service that has been restarted 5 times within 10 seconds is not restarted again. It keeps the status of its last exit, `failed` in `jumpctl status` unless the exit was clean, and the daemon logs that it gave up. `jumpctl start` or `jumpctl restart` clears the count and starts the service again.
 
 ## STATUS
 `jumpctl status UNIT` prints the native status text. Services write it to their runtime state; Jumpstart maps it to a unit state:
@@ -133,6 +144,8 @@ Stopping a service sends `SIGTERM` to its main process, waits up to 10 seconds, 
 * `stopped`, or no status at all: `inactive`.
 * `stopped with an exit code N`: `inactive` when the exit followed a stop that Jumpstart requested (usually `N` is 143, from `SIGTERM`), otherwise `failed`. The status text stays after a stop; it never prevents the next start.
 * Anything else: `unknown`.
+
+The status of a service waiting to be restarted is still the one its last exit wrote.
 
 ## Example Service
 
@@ -227,7 +240,7 @@ The members of target `T` are its `wants` plus units enabled into it. `jumpctl e
 
 Cycles through target `wants` or target enablement links are validation and load errors, and a target in a cycle cannot be started. Starting a target starts its transitive members and their `depends` closure, ordered by `depends` and `after`; if any of them fails to start, the others still start and the request reports the failures (`E_PARTIAL`). Stopping a target stops its active transitive members in reverse start order. An unqualified `multi` decfile acts as a target whose members are its sub-units: `jumpctl start foo` starts its mounts, then its services, then its timers (subject to `depends` and `after`), and `jumpctl stop foo` stops them in reverse order. Each sub-unit (`foo::bar`) is a service, mount, or timer of its own.
 
-A native unit is `enabled` when linked in `enabled/` or any `targets/*/` directory, `static` when only named by a target's `wants`, and `disabled` otherwise. Native units do not report `indirect`, `masked`, or `generated`.
+A native unit is `enabled` when linked in `enabled/` or any `targets/*/` directory, `static` when only named by a target's `wants`, and `disabled` otherwise. Native units do not report `indirect`, `masked`, or `generated`. In user mode a user with no `cores/enabled` directory of their own starts with `serviceHandler` plus the root-owned site default markers in `/etc/jumpstart/users/cores/enabled`; an absent site directory adds nothing, and an invalid one is ignored with a warning. A user's own initialized enabled set always wins.
 
 Native activation starts the boot target. Deactivation stops every active native unit, including units started individually with `jumpctl start`, in reverse start order. `jumpctl isolate T` starts `T` and then stops every active native unit that `T` does not require, that is, every unit that is neither a transitive member of `T` nor in its members' `depends` closure.
 

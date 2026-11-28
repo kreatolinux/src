@@ -164,6 +164,9 @@ type
     procRoot*: string                 ## "/proc"
     requestWaitMs*: int64
     onExit*: proc(status: int) {.closure.}  ## user mode final action
+    onStartupComplete*: proc() {.closure.}
+      ## Called once when startup completed (checkStartupTail): the user
+      ## daemon's readiness notification (`--ready-fd`).
     when defined(jumpstartTestHooks):
       faultHook*: proc() {.closure.}
         ## Test builds only: called once per loop turn inside the guard, so a
@@ -203,6 +206,7 @@ type
     nativeQueue*: Deque[int]
     nativeLocks*: LockManager          ## §11.6 unit/core/log locks of native calls
     enabledReadError*: string
+    userDefaultError*: string          ## last reported site-default problem
     faultBackoffMs*: int
     faulted*: bool
     reportedWaitErrors*: int
@@ -247,6 +251,13 @@ proc log*(d: Daemon; level: CoreLogLevel; core, message: string) =
     if core.len > 0: d.config.logger.logCore(level, core, message)
     else: d.config.logger.log(level, "jumpstart", message)
   except CatchableError: discard
+
+proc noteUserDefaultError*(d: Daemon; message: string) =
+  ## An invalid site default directory of user daemons is logged once per
+  ## message and never fails startup.
+  if message == d.userDefaultError: return
+  d.userDefaultError = message
+  if message.len > 0: d.log(clWarn, "", message & "; using {serviceHandler}")
 
 proc loopFault*(d: Daemon; what: string; e: ref Exception) =
   ## One failed step of the event loop. PID 1 must never die from it (an

@@ -58,6 +58,9 @@ proc killUnitProcesses(ctx: NativeContext; record: ServiceRecord) =
 proc stopService*(ctx: NativeContext; serviceName: string) =
   ## Stop a service. Stopping a service that is not running is a success.
   let record = ctx.findService(serviceName)
+  if not record.isNil:
+    cancelRestart(record)
+    ctx.invalidateService(serviceName)
   if record.isNil or not record.running:
     if not record.isNil:
       # A oneshot that already exited, or a crashed daemon, may still have

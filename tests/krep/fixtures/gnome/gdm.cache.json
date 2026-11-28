@@ -1,0 +1,31 @@
+[
+ 4,
+ {
+  "gdm": {
+   "50.2": {
+    "tar.xz": "50/gdm-50.2.tar.xz"
+   },
+   "50.3": {
+    "tar.xz": "50/gdm-50.3.tar.xz"
+   },
+   "51.0": {
+    "tar.xz": "51/gdm-51.0.tar.xz"
+   },
+   "51.1": {
+    "tar.xz": "51/gdm-51.1.tar.xz"
+   },
+   "51.1.1": {
+    "tar.xz": "51/gdm-51.1.1.tar.xz"
+   },
+   "51.alpha": {
+    "tar.xz": "51/gdm-51.alpha.tar.xz"
+   },
+   "51.beta": {
+    "tar.xz": "51/gdm-51.beta.tar.xz"
+   },
+   "51.rc": {
+    "tar.xz": "51/gdm-51.rc.tar.xz"
+   }
+  }
+ }
+]

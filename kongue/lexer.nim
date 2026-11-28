@@ -134,7 +134,14 @@ proc readTripleString(lex: var Lexer): string =
       discard lex.advance()
       break
     else:
-      result.add(lex.advance())
+      let next = lex.advance()
+      if next == '\\' and lex.peek() == '$':
+        # Triple strings are raw, but `\$` is the one escape that protects a
+        # dollar from interpolation; other backslashes stay verbatim.
+        discard lex.advance()
+        result.add(escapedDollar)
+      else:
+        result.add(next)
 
 proc readString(lex: var Lexer, quote: char): string =
   ## Read a quoted string
@@ -148,6 +155,9 @@ proc readString(lex: var Lexer, quote: char): string =
       raise newException(ValueError, "String exceeded maximum length - possible malformed input")
     let ch = lex.peek()
     if ch == '\0':
+      if braceDepth > 0:
+        raise newException(ValueError, "Unterminated ${...} expression in quoted string at line " &
+            $lex.line & ", column " & $lex.col)
       break
     elif ch == '$' and lex.peek(1) == '{':
       # Start of variable expression - track brace depth
@@ -196,6 +206,11 @@ proc readString(lex: var Lexer, quote: char): string =
           else: result.add(next)
         else:
           result.add(lex.advance())
+    elif ch == quote and braceDepth > 0:
+      # The outer quote arrived before the reference closed. Treating it as
+      # text would swallow the rest of the file into this string.
+      raise newException(ValueError, "Unterminated ${...} expression in quoted string at line " &
+          $lex.line & ", column " & $lex.col)
     elif ch == quote and braceDepth == 0:
       discard lex.advance()
       break
@@ -209,6 +224,11 @@ proc readString(lex: var Lexer, quote: char): string =
       of '\\': result.add('\\')
       of '"': result.add('"')
       of '\'': result.add('\'')
+      of '$':
+        # ``\$`` is a literal dollar (kongue(5), CUSTOM FUNCTIONS). Mark it so
+        # variable resolution leaves it alone; resolveVariables restores the
+        # ``$`` at the end.
+        result.add(escapedDollar)
       else: result.add(next)
     else:
       result.add(lex.advance())
@@ -439,6 +459,7 @@ proc peekToken*(lex: var Lexer): Token =
 
 proc tokenize*(input: string): seq[Token] =
   ## Tokenize entire input into a sequence of tokens
+  rejectMarkerBytes(input, "Kongue source")
   result = @[]
   var lex = initLexer(input)
 

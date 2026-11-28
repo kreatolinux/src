@@ -28,13 +28,29 @@ Use **krep --help**, **krep TASK --help**, and
 # TASKS
 **check**
 : Check upstream package versions without changing repository versions or
-checksums. Accepts **--package**, **--repo**, and **--backend**. Quote package
-wildcards to prevent shell expansion. Network access may be required.
+checksums. Accepts **--package**, **--repo**, and **--backend**. The backend is
+one of `repology`, `arch`, `githubReleases`, `gnome` or `gitlab`; a package's
+`chkupd.cfg` selects its own backend and overrides **--backend**. Quote package
+wildcards to prevent shell expansion. Network access may be required. See
+chkupd.cfg(5) for the per-package configuration, including the `gnome`
+backend's module, series and stability rules and the `gitlab` backend's
+host, project and tag handling.
 
 **update**
 : Explicitly attempt to update package versions and checksums from upstream.
+The backend is one of `repology`, `arch`, `githubReleases`, `gnome` or `gitlab`;
+a package's `chkupd.cfg` selects its own backend and overrides **--backend**.
 Review repository changes before committing them. Unlike update, check never
 requests automatic package updates.
+
+A version bump is fatal when a fetched source URL is hardcoded, that is, does
+not contain `${version}`: the old tarball would still be downloaded while only
+the version line changed.
+Local sources and checksum entries marked `SKIP` are exempt. Migrate such a
+recipe by templating its URL, or configure `gnome tarball=download` or
+`gitlab archive=gitlab` so the backend writes a templated URL through a
+`SourceRewrite`. A `SourceRewrite` targets an index in the common `sources:`
+list only; per-architecture source groups are checked separately.
 
 **clean**
 : Delete outdated archives from the cache selected by **--dir**. This is not
@@ -164,6 +180,26 @@ bypass another build's output lock.
 : Use an explicit GRUB template instead of the selected resource directory's
 `grub.cfg`. The template must contain `@INIT@`.
 
+**--trim=NAME|none|FILE**
+: Trim a private staged copy of the rootfs. Default: `none`. A bare name selects
+`<dataDir>/trim/<NAME>.kg`; the bundled `live` policy keeps GNOME desktop files
+and drops build-only files, documentation and unused locales; a path selects an
+explicit policy. The input rootfs is never modified.
+
+**--firmware=keep|trim**
+: Override the trim policy's firmware rule. `trim` requires a policy with
+`firmware_exclude` (the bundled `live` policy has one); `keep` ships all blobs.
+
+**--squashfsCompression=TYPE**
+: Override the policy's squashfs compressor (`gzip`, `lzo`, `xz`, `zstd`,
+`lz4`). An explicit value clears an incompatible policy compression level.
+
+**--squashfsBlockSize=SIZE**
+: Override the policy's squashfs block size, a power of two from 4K to 1M.
+
+**--squashfsCompressionLevel=N**
+: Override the policy's compressor level (9 for gzip/lzo, up to 22 for zstd).
+
 **--initramfsGenerator=dracut|booster|kickoff**
 : Initramfs generator. Default: dracut. `booster` is rejected for **iso** (it
 cannot assemble the live squashfs-on-ISO root); it is valid for **disk**.
@@ -177,6 +213,39 @@ rather than a partition label, and execs whatever `init=` names, so it does not
 assume an init system. No host udev, `depmod` or `switch_root` is needed; the
 preflight then requires only `kickoff` (its companion `kickoff-init` is looked
 for beside it).
+
+## Live overlay fragments
+For **iso** the asset directory is staged in this order: `overlay/`, then
+`overlays/<init>/` (the `[Core] init` value of `/etc/kreato-release`), then
+every fragment in `fragments/` whose conditions the rootfs meets. A fragment is
+what makes an optional piece of an image modular: an image only receives the
+files of features it has, for any init.
+
+No Kreato live policy is bundled. A live medium's host name, live user,
+published password, per-boot machine ID, sshd rule and display-manager getty are
+package content (`kreato-live-essentials` for a Jumpstart medium), so they reach
+an image through the package manager and never change an installed system. The
+bundled directory only defines the mechanism, for **--dataDir** of your own.
+
+A fragment is a directory with a declarative Kongue `fragment.kg` manifest and
+an `overlay/` tree:
+
+```kongue
+description: "One line, required"
+init: "jumpstart"        # optional: only for this init; absent means any init
+requires: [ ... ]        # every path must exist in the input rootfs
+requires_any: [ ... ]    # at least one must exist
+excludes: [ ... ]        # none may exist
+```
+
+Only those five fields are accepted, and a list may not be empty. Conditions are
+literal rootfs-relative paths, not patterns, evaluated against the input rootfs
+before any overlay is copied, and resolved with the same chroot semantics as the
+copy:
+`usr/sbin/sshd` matches through a `usr/sbin -> bin` link, and an absolute link
+never reaches the host. A fragment may replace a file from `overlay/` or
+`overlays/<init>/`; two fragments writing the same path is an error. Fragments
+apply in directory-name order.
 
 ## disk
 Accepts **--rootfs**, **--output**, **--init**, **--kernelVersion**,
@@ -224,8 +293,13 @@ the rootfs for the same architecture; krep does not provide it. Needs `chroot`.
 ## Both image tasks
 **--dataDir=DIRECTORY**
 : Override the command-specific asset directory. For rootfs this directory
-contains `arch/` and optionally `overlay/`. For iso it contains `overlay/`,
-`overlays/`, and `grub.cfg`. This takes precedence over normal resource lookup.
+contains `arch/` and optionally `overlay/`. For iso it may contain `overlay/`,
+`overlays/`, `fragments/`, and `grub.cfg`; the bundled directory ships the GRUB
+templates and the trim policy (`trim/live.kg`), because live policy is package
+content. Live rootfs configurations live under the rootfs asset directory's
+`arch/ARCH/configs/` (for example `gnome-live.kg` and `tty-live.kg`) and are
+selected with **rootfs --buildType**. This takes precedence over normal resource
+lookup.
 
 # ENVIRONMENT
 **KREP_DATA_DIR**

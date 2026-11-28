@@ -205,8 +205,10 @@ proc refreshEnabled*(d: Daemon) =
   ## daemon runs. The fixed E_STATE rule of §20.2 step 4 stays fixed.
   if d.stateError.isSome: return
   try:
-    d.enabled = readEnabledState(d.config.statePaths).enabled
+    let state = readEnabledState(d.config.statePaths)
+    d.enabled = state.enabled
     d.enabledReadError = ""
+    d.noteUserDefaultError(state.userDefaultError)
   except CatchableError as e:
     if e.msg != d.enabledReadError:
       d.enabledReadError = e.msg

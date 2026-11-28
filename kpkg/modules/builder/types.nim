@@ -52,6 +52,7 @@ type
 
     # SONAME consumer rebuild tracking
     sonameChanged*: bool ## True if SONAME change detected
+    removedSonames*: seq[string] ## SONAMEs this build no longer provides
     consumersToRebuild*: seq[string] ## Packages to rebuild as consumers
 
     # Override configuration
@@ -132,6 +133,7 @@ type
     disablePkgInfo*: bool           ## Whether to disable pkginfo writing
     ignorePostInstall*: bool        ## Ignore postinstall failures (still runs hooks)
     deferPostInstall*: bool         ## Do not run postinstall hooks (explicit repair mode)
+    targetArch*: string             ## Normalized target arch for per-arch keys
 
   # Proc type aliases for callbacks (avoids circular imports)
   BuilderProc* = proc(cfg: var BuildConfig): bool
@@ -172,6 +174,7 @@ proc initBuildConfig*(package: string, destdir: string, offline = false,
     ignoreUseCacheIfAvailable: ignoreUseCacheIfAvailable,
     isBootstrap: isBootstrap,
     sonameChanged: false,
+    removedSonames: @[],
     consumersToRebuild: @[],
     commit: commit,
     commitRepo: commitRepo,

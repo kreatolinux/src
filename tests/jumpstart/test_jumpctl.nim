@@ -5,7 +5,7 @@
 ## state. A fake daemon in this process listens on the mode's control socket
 ## and answers each connection from a script, speaking the §14.5 protocol
 ## (including `event` lines). Local commands are checked to never connect.
-import std/[json, os, osproc, posix, streams, strtabs, strutils, tables, times, unittest]
+import std/[algorithm, json, os, osproc, posix, streams, strtabs, strutils, tables, times, unittest]
 import std/net
 import jumpstartcore/registry
 
@@ -145,7 +145,8 @@ proc readable(fd: SocketHandle; ms: int): bool =
   posix.poll(addr p, 1, cint(ms)) > 0
 
 proc jumpctl(args: openArray[string]; steps: seq[Step] = @[]; mode = "user";
-             env: openArray[(string, string)] = []; interruptOn = ""): Run =
+             env: openArray[(string, string)] = []; interruptOn = "";
+             exe = ""): Run =
   let path = socketPath(mode)
   createDir(parentDir(path))
   removeFile(path)
@@ -155,7 +156,8 @@ proc jumpctl(args: openArray[string]; steps: seq[Step] = @[]; mode = "user";
   var vars = newStringTable({"JUMPCTL_TEST_ROOT": fixture, "JUMPCTL_TEST_MODE": mode,
     "PATH": getEnv("PATH")})
   for (key, value) in env: vars[key] = value
-  let process = startProcess(binary, args = args, env = vars, options = {})
+  let program = if exe.len > 0: exe else: binary
+  let process = startProcess(program, args = args, env = vars, options = {})
   if interruptOn.len > 0:
     # Ctrl-C once the fixture adapter has signalled that it is running.
     let ready = epochTime() + 30
@@ -571,6 +573,25 @@ suite "power, users, and env (§21.6, §21.8, §21.9)":
     check refused.stdout == ""
     check refused.code == 1
 
+  test "the plain power command names start the same request":
+    # The package installs poweroff/reboot/halt as links to jumpctl; the
+    # invoked name picks the command, and busybox-style options are ignored.
+    const names = [("poweroff", "powering off"), ("reboot", "rebooting"),
+                   ("halt", "halting")]
+    for (name, text) in names:
+      let link = getAppDir() / name   # the invoked name selects the command
+      removeFile(link)
+      createSymlink(binary, link)
+      let plain = jumpctl([], @[step(ok())], mode = "system", exe = link)
+      check plain.code == 0
+      check plain.requests.len == 1
+      check plain.requests[0]["power"]["action"].getStr == name
+      check plain.stdout == "jumpctl: " & text & "\n"
+      let forced = jumpctl(["-f"], @[step(ok())], mode = "system", exe = link)
+      check forced.code == 0
+      check forced.requests[0]["power"]["action"].getStr == name
+      removeFile(link)
+
   test "users list":
     let r = jumpctl(["users", "list"], @[step(ok(%*{"users": [
       {"uid": 1000, "user": "alice", "sessions": 2, "state": "running", "linger": true},
@@ -685,6 +706,53 @@ suite "cores (§21.10 - §21.15)":
       r = local(["cores", "enable", bad, "--now"], mode = "system")
       check r.code == 1
       check r.stderr.startsWith("jumpctl: " & bad & ": E_NAME: ")
+
+  test "user mode: site default enabled cores":
+    resetFixture()
+    let site = fixture / "etc/users/cores/enabled"
+    createDir(site)
+    writePrivate(site / "demo", "")
+    var r = local(["cores", "list", "--enabled"], mode = "user")
+    check r.stdout == "serviceHandler\ndemo\n"
+    check r.stderr == ""
+    r = local(["cores", "show", "demo"], mode = "user")
+    check r.stdout.contains("yes")
+    # System mode never reads the site directory.
+    r = local(["cores", "list", "--enabled"], mode = "system")
+    check r.stdout == "serviceHandler\n"
+    # The first change materializes the effective set, site defaults included:
+    # delegator's target demo is enabled through them.
+    r = local(["cores", "enable", "delegator"], mode = "user")
+    check r.code == 0
+    check r.stdout == "jumpctl: enabled core delegator\n"
+    var names: seq[string]
+    for kind, path in walkDir(enabledDir("user"), relative = true): names.add path
+    names.sort()
+    check names == @["delegator", "demo", "serviceHandler"]
+    # The user's own state wins from now on: disabling demo works locally
+    # only after delegator is gone, and the site marker stays.
+    check local(["cores", "disable", "delegator"], mode = "user").code == 0
+    check local(["cores", "disable", "demo"], mode = "user").code == 0
+    r = local(["cores", "list", "--enabled"], mode = "user")
+    check r.stdout == "serviceHandler\n"
+    check fileExists(site / "demo")
+
+  test "user mode: an invalid site directory warns and falls back to {serviceHandler}":
+    resetFixture()
+    let site = fixture / "etc/users/cores/enabled"
+    createDir(site)
+    writePrivate(site / "demo", "not empty")
+    var r = local(["cores", "list", "--enabled"], mode = "user")
+    check r.code == 0
+    check r.stdout == "serviceHandler\n"
+    check r.stderr.startsWith("jumpctl: warning: site default enabled cores " & site & " ignored: ")
+    r = local(["cores", "enable", "demo"], mode = "user")
+    check r.code == 0
+    check r.stderr.startsWith("jumpctl: warning: site default enabled cores ")
+    var names: seq[string]
+    for kind, path in walkDir(enabledDir("user"), relative = true): names.add path
+    names.sort()
+    check names == @["demo", "serviceHandler"]
 
   test "enable --now and disable --now persist only after the live change":
     resetFixture()

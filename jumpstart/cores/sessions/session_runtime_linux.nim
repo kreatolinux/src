@@ -6,11 +6,20 @@
 ## /run/user/UID that is not such a mount fails with E_PERMISSION); the
 ## cgroup users/UID/ with its daemon/ leaf, delegated as §15.1 rule 4; then
 ## `jumpstart --user` spawned directly into users/UID/daemon/ with
-## supplementary groups, GID and UID set, every capability dropped (bounding
-## set, ambient, and the permitted/effective sets through the UID change),
-## PR_SET_NO_NEW_PRIVS, the user-mode base environment (§7.5) and the home
-## directory as working directory; finally a wait of up to 10 seconds for the
-## user socket to accept connections.
+## supplementary groups, GID and UID set, every capability dropped (ambient,
+## and the permitted/effective sets through the UID change), the user-mode
+## base environment and the home directory as working directory; finally a
+## wait of up to 10 seconds for the user socket to accept connections.
+##
+## The user daemon keeps PR_SET_NO_NEW_PRIVS unset and the inherited capability
+## bounding set: execve resets neither, so setting them would break set-user-ID
+## programs such as sudo(8) for the whole session.
+##
+## The user daemon also gets the write end of a readiness pipe as descriptor 3
+## (`jumpstart --user --ready-fd 3`); after the socket, `start` waits up to 20
+## more seconds for its 'R' (startup completed). Readiness is best-effort: a
+## closed pipe, unexpected byte, exit or timeout is logged as "not ready", but
+## the session still starts and PAM login continues. It is not a hard gate.
 ##
 ## The readiness probe runs in a short-lived child that has dropped to the
 ## user's credentials before it connects, so the system daemon itself never
@@ -46,6 +55,12 @@ type
     pause*: proc(milliseconds: int) {.closure.}
     log*: SessionRuntimeLog
     onExit*: SessionExitHandler
+    readyWaitMs*: int64          ## readiness wait; 0 = UserReadyWaitMs
+
+  UserReadiness* = enum
+    ## Outcome of the readiness wait.
+    urReady = "ready", urEof = "closed without readiness",
+    urExited = "exited", urTimeout = "timed out", urInvalid = "unexpected byte"
 
   DaemonRecord = object
     account: AccountInfo
@@ -64,16 +79,20 @@ type
 
 const
   UserSocketWaitMs* = 10_000'i64     ## §7.6 step 4.5
+  UserReadyWaitMs* = 20_000'i64      ## readiness wait after the socket
+  UserReadyFd* = 3                   ## the readiness pipe in the user daemon
   UserStopGraceMs* = 30_000'i64      ## §7.6 step 5
   UserKillReapMs* = 5_000'i64
   RunUserTmpfsOptions* = "size=10%,mode=0700"
+  ReadyToken = 'R'                   ## cores/daemon/readiness.ReadyByte
 
 proc defaultLinuxSessionConfig*(jumpstartExecutable: string; reaper: Reaper;
                                 usersCgroupRoot: string): LinuxSessionConfig =
   LinuxSessionConfig(jumpstartExecutable: jumpstartExecutable,
     runUserRoot: "/run/user", usersCgroupRoot: usersCgroupRoot,
     cgroupSystem: defaultCgroupSystem(), mountInfoPath: "/proc/self/mountinfo",
-    socketRelative: ".local/share/jumpstart/jumpstart.sock", reaper: reaper)
+    socketRelative: ".local/share/jumpstart/jumpstart.sock", reaper: reaper,
+    readyWaitMs: UserReadyWaitMs)
 
 proc tmpfsData*(uid, gid: uint32): string =
   RunUserTmpfsOptions & ",uid=" & $uid & ",gid=" & $gid
@@ -129,6 +148,7 @@ when defined(linux):
   {.emit: """
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <string.h>
 #include <time.h>
@@ -145,13 +165,8 @@ when defined(linux):
 #endif
 static int js_drop_identity(unsigned gid, unsigned uid, const gid_t *groups, int ngroups) {
   int cap;
-  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
-  for (cap = 0; cap < 64; cap++) {
-    if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0) {
-      if (errno == EINVAL) break;
-      return -1;
-    }
-  }
+  /* Neither PR_SET_NO_NEW_PRIVS nor PR_CAPBSET_DROP: both survive execve, so
+     either one would break sudo(8) for the user's whole session. */
   if (setgroups((size_t)ngroups, groups) != 0) return -1;
   if (setresgid(gid, gid, gid) != 0) return -1;
   if (setresuid(uid, uid, uid) != 0) return -1;
@@ -177,17 +192,30 @@ static int js_probe_unix(const char *path, int timeout_ms) {
     nanosleep(&delay, NULL);
   }
 }
+/* ready >= 0: the readiness pipe's write end, which becomes descriptor 3 of
+   the child (without FD_CLOEXEC: it must survive execve); every other
+   descriptor >= 3 is closed. It is first moved above every descriptor in
+   use, so dup2 onto 3 cannot clobber one that is still needed. */
 static void js_session_child(int gate, int devnull, const char *cwd, unsigned gid,
     unsigned uid, const gid_t *groups, int ngroups, const char *exe,
-    char *const argv[], char *const envp[], const char *probe, int probe_timeout) {
-  char token; ssize_t n; long maxfd; int fd;
+    char *const argv[], char *const envp[], const char *probe, int probe_timeout,
+    int ready) {
+  char token; ssize_t n; long maxfd; int fd, keep = 3;
   if (setsid() < 0) _exit(126);
   do { n = read(gate, &token, 1); } while (n < 0 && errno == EINTR);
   if (n != 1 || token != 'x') _exit(126);
+  if (ready >= 0) {
+    ready = fcntl(ready, F_DUPFD, 10);
+    if (ready < 0) _exit(126);
+  }
   if (dup2(devnull, 0) < 0 || dup2(devnull, 1) < 0 || dup2(devnull, 2) < 0) _exit(126);
+  if (ready >= 0) {
+    if (dup2(ready, 3) < 0) _exit(126);
+    keep = 4;
+  }
   maxfd = sysconf(_SC_OPEN_MAX);
   if (maxfd < 3 || maxfd > 65536) maxfd = 65536;
-  for (fd = 3; fd < maxfd; fd++) close(fd);
+  for (fd = keep; fd < maxfd; fd++) close(fd);
   if (js_drop_identity(gid, uid, groups, ngroups) != 0) _exit(126);
   if (chdir(cwd) != 0) _exit(126);
   if (probe) _exit(js_probe_unix(probe, probe_timeout));
@@ -204,7 +232,7 @@ static int js_umount(const char *path, int detach) {
   proc cSessionChild(gate, devnull: cint; cwd: cstring; gid, uid: cuint;
                      groups: ptr Gid; ngroups: cint; exe: cstring;
                      argv, envp: cstringArray; probe: cstring;
-                     probeTimeout: cint) {.importc: "js_session_child", nodecl, noreturn.}
+                     probeTimeout, ready: cint) {.importc: "js_session_child", nodecl, noreturn.}
   proc cMountTmpfs(path, data: cstring): cint {.importc: "js_mount_tmpfs", nodecl.}
   proc cUmount(path: cstring; detach: cint): cint {.importc: "js_umount", nodecl.}
   proc cGetGroupList(user: cstring; group: Gid; groups: ptr Gid;
@@ -226,10 +254,12 @@ static int js_umount(const char *path, int detach) {
   proc forkAsUser(runtime: LinuxSessionRuntime; account: AccountInfo;
                   groups: seq[Gid]; cgroupProcs: string; probe: string;
                   probeTimeoutMs: int; owner: string;
-                  callback: ChildCallback): Pid =
+                  callback: ChildCallback; readyFd: cint = -1): Pid =
     ## One fork path for the daemon and the readiness probe. The child waits
     ## on a gate until it is registered with the reaper and placed in its
     ## cgroup, so it can neither exit unobserved nor run outside its cgroup.
+    ## `readyFd` (daemon only): the readiness pipe's write end, passed as
+    ## descriptor 3 with `--ready-fd 3`; the caller keeps and closes its copy.
     let exe = runtime.config.jumpstartExecutable
     # §7.5 user-mode base environment; RUNTIME is /run/user/UID (just
     # mounted), so XDG_RUNTIME_DIR is set. Nothing of our own environment.
@@ -238,6 +268,7 @@ static int js_umount(const char *path, int detach) {
     let runtimeDir = canonicalRuntimeDirFor(int(account.uid))
     let canonical = runtime.runtimeDirFor(account.uid) == runtimeDir
     var argvStore = @[exe, "--user"]
+    if readyFd >= 0: argvStore.add @["--ready-fd", $UserReadyFd]
     let envStore = environmentVector(baseEnvironment(cmUser, identity,
       if canonical: runtimeDir else: "", canonical))
     var argv = newSeq[cstring](argvStore.len + 1)
@@ -265,7 +296,7 @@ static int js_umount(const char *path, int detach) {
       cSessionChild(gate[0], devnull, home.cstring, cuint(account.gid),
         cuint(account.uid), addr groupStore[0], cint(groupStore.len), exe.cstring,
         cast[cstringArray](addr argv[0]), cast[cstringArray](addr envp[0]),
-        probeC, cint(probeTimeoutMs))
+        probeC, cint(probeTimeoutMs), readyFd)
     discard posix.close(gate[0])
     discard posix.close(devnull)
     try:
@@ -284,6 +315,26 @@ static int js_umount(const char *path, int detach) {
   proc pumpReaper(runtime: LinuxSessionRuntime) =
     let r = runtime.config.reaper
     if r.sigChldPending: discard r.drainWakeup() else: discard r.drain()
+
+  proc awaitReady(runtime: LinuxSessionRuntime; uid: SessionUid;
+                  readFd: cint): UserReadiness =
+    ## Wait (pumping the reaper through `pause`, like the other waits) until
+    ## the user daemon writes 'R', closes the pipe, exits, or the readiness
+    ## timeout elapses. `readFd` is non-blocking.
+    let waitMs = if runtime.config.readyWaitMs > 0: runtime.config.readyWaitMs
+                 else: UserReadyWaitMs
+    let deadline = runtime.config.now() + waitMs
+    while true:
+      var token: char
+      let n = posix.read(readFd, addr token, 1)
+      if n == 1: return (if token == ReadyToken: urReady else: urInvalid)
+      if n == 0: return urEof
+      if errno notin [EAGAIN, EWOULDBLOCK, EINTR]: return urEof
+      runtime.pumpReaper()
+      if not (runtime.daemons.hasKey(uid) and runtime.daemons[uid].running):
+        return urExited
+      if runtime.config.now() >= deadline: return urTimeout
+      runtime.config.pause(10)
 
   proc socketPathFor(runtime: LinuxSessionRuntime; account: AccountInfo): string =
     account.home / runtime.config.socketRelative
@@ -446,14 +497,32 @@ static int js_umount(const char *path, int detach) {
     var record = DaemonRecord(account: account, running: true, starting: true)
     runtime.daemons[uid] = record
     let rt = runtime
+    # The readiness pipe: both ends are close-on-exec here, and only the user
+    # daemon gets the write end, as fd 3.
+    var readyPipe: array[2, cint] = [cint(-1), cint(-1)]
+    if posix.pipe(readyPipe) == 0:
+      for fd in readyPipe: discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+      discard fcntl(readyPipe[0], F_SETFL, fcntl(readyPipe[0], F_GETFL) or O_NONBLOCK)
+    else:
+      runtime.say("cannot create the readiness pipe for " & account.name & ": " &
+        osErrorMsg(osLastError()))
+      readyPipe = [cint(-1), cint(-1)]
+    defer:
+      if readyPipe[0] >= 0: discard posix.close(readyPipe[0])
+    let onDaemonExit = proc(status: ChildStatus) =
+      if rt.daemons.hasKey(uid):
+        rt.daemons[uid].running = false
+        rt.daemons[uid].exitPending = true
+        rt.daemons[uid].exitStatus = status
     try:
-      record.pid = runtime.forkAsUser(account, groups, cgroupProcs, "", 0,
-        "user:" & $uid & "/daemon",
-        proc(status: ChildStatus) =
-          if rt.daemons.hasKey(uid):
-            rt.daemons[uid].running = false
-            rt.daemons[uid].exitPending = true
-            rt.daemons[uid].exitStatus = status)
+      try:
+        record.pid = runtime.forkAsUser(account, groups, cgroupProcs, "", 0,
+          "user:" & $uid & "/daemon", onDaemonExit, readyPipe[1])
+      finally:
+        # The parent never keeps the write end: EOF then means the daemon
+        # (the only holder) closed it or exited. The probe never gets it.
+        if readyPipe[1] >= 0: discard posix.close(readyPipe[1])
+        readyPipe[1] = -1
     except CatchableError as e:
       runtime.daemons.del(uid)
       runtime.say("cannot spawn user daemon of " & account.name & ": " & e.msg)
@@ -466,6 +535,15 @@ static int js_umount(const char *path, int detach) {
     runtime.pumpReaper()
     let current = runtime.daemons[uid]
     if ready and current.running:
+      if readyPipe[0] >= 0:
+        let outcome = runtime.awaitReady(uid, readyPipe[0])
+        if outcome == urReady:
+          runtime.say("user daemon of " & account.name & " is ready")
+        else:
+          runtime.say("user daemon of " & account.name & " started but not ready (" &
+            $outcome & ")")
+      # A daemon that exited during the readiness wait is reported by `tick`
+      # like any later exit.
       runtime.daemons[uid].starting = false
       return soStarted
     if current.running:

@@ -23,13 +23,17 @@ proc githubReleasesCheck*(package: string, repo: string,
                 skipIfDownloadFails = true, trimString = "", verbose = false) =
   let pkgName = lastPathPart(package)
   let packageDir = repo / pkgName
-  var client = newHttpClient(timeout = 30_000, userAgent = "Klinux chkupd/" & ver &
-    " (issuetracker: https://github.com/kreatolinux/src/issues)")
-  defer: client.close()
+  # Validate the configured repository before creating an HTTPS client. Nim's
+  # newHttpClient initializes the process-wide TLS context, which can fail on
+  # hosts without a certificate store; a malformed configuration must fail
+  # locally instead of crashing the whole wildcard sweep.
   let repoParts = githubReleasesRepo.split('/')
   if repoParts.len != 2 or repoParts.anyIt(it.len == 0):
     raise newException(ValueError, "GitHub repository must be owner/name: " & githubReleasesRepo)
   let encodedRepo = repoParts.mapIt(encodeUrl(it, usePlus = false)).join("/")
+  var client = newHttpClient(timeout = 30_000, userAgent = "Klinux chkupd/" & ver &
+    " (issuetracker: https://github.com/kreatolinux/src/issues)")
+  defer: client.close()
   var response: string
   try:
     response = client.getContent("https://api.github.com/repos/" &

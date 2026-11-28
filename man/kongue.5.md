@@ -115,7 +115,17 @@ supported_ops:
           - "/run/example"
 ```
 
-Header data is declarative: interpolation and expression evaluation are not performed in header values. Existing flat headers and lists retain their ordinary Kongue behavior.
+A header value and a list item are the rest of their line. A quoted string
+contributes its text without the quotes; `$name` and `${...}` are kept as source
+text until a consumer interpolates the value, and whitespace between the pieces
+of an unquoted value is kept as a single space. So `summary: words here` is one
+value, `- $dep` is one item holding a reference, and `tag: "v"${version}` is `v`
+followed by the version. A value belongs to the line of its key: a nested block
+under a key is a nested value, never that key's value. A nested block must also
+be indented past the key's column; an unindented following key starts a new
+entry rather than becoming the previous key's value.
+
+Existing flat headers and lists retain their ordinary Kongue behavior.
 
 The structured-header grammar is:
 
@@ -124,9 +134,10 @@ header       = *( field / comment-line / NL )
 field        = key ":" SP value [ comment ] NL
              / key ":" [ comment ] NL [ INDENT block DEDENT ]
 block        = mapping / sequence
-mapping      = 1*( key ":" ( SP value [ comment ] NL
+mapping      = 1*( comment-line
+                 / key ":" ( SP value [ comment ] NL
                            / [ comment ] NL [ INDENT block DEDENT ] ) )
-sequence     = 1*( "-" SP ( value [ comment ] NL / inline-map ) )
+sequence     = 1*( comment-line / "-" SP ( value [ comment ] NL / inline-map ) )
 inline-map   = key ":" ( SP value [ comment ] NL
                        / [ comment ] NL [ INDENT block DEDENT ] )
                *( ALIGN key ":" ( SP value [ comment ] NL
@@ -139,7 +150,15 @@ comment-line = *SP "#" *( any character except NL ) NL
 
 `INDENT` and `DEDENT` are increases and decreases in leading spaces. `ALIGN` returns to the column of the first key after `- `. The typed `value` alternatives shown above apply in manifest mode; ordinary mode continues to interpret values such as `true` and `42` as strings.
 
-A key followed by neither a value nor a nested block has an empty value. The application reading the header treats it as an empty sequence or an empty mapping, whichever the key expects; for example `subsystems:` on its own line is an empty list.
+A key followed by neither a value nor a nested block, or followed only by comment
+lines, has an empty value. The application reading the header treats it as an empty
+sequence or an empty mapping, whichever the key expects; for example `subsystems:` on
+its own line is an empty list.
+
+A lone `-` with no value on its line is a parse error. A `${...}` must close before
+the end of its line. Text outside a function block is a once-per-script warning in
+ordinary mode (`ignoring text outside a function block at line N`) and an error in
+manifest mode.
 
 ## MANIFEST MODE
 Manifest mode is a strict parser mode selected by the application loading a document, such as Jumpstart when it loads a core's `init.kg`. It is not enabled by a declaration inside the document. In manifest mode:
@@ -150,9 +169,10 @@ Manifest mode is a strict parser mode selected by the application loading a docu
 4. Strings must be quoted. The only unquoted header scalars are `true`, `false`, and non-negative decimal integers; these have boolean and integer types rather than string types.
 5. Function names are exact and case-sensitive. `init` and `shutdown` cannot be qualified, and other function names cannot begin with `init_` or `shutdown_`. Defining both a qualified function and the equivalent underscore form, such as `start_unit mount` and `func start_unit_mount`, is an error.
 6. Variable references, including `$name`, `${name}`, `${name.key}`, and bare names in conditions, are exact and case-sensitive.
-7. Comments beginning with `#` are accepted on their own lines and after header values.
-8. Function and method names in expressions must be literal; computed call names are rejected.
-9. The header ends at the first function block. Header fields after it, and any other text outside a function block, are errors rather than being ignored.
+7. Comments beginning with `#` are accepted on their own lines and after header values. A `${` inside a comment is text: nothing in a comment is validated. A `${...}` that never closes is an error. A `#` inside a quoted or triple-quoted string is string text, not a comment.
+8. Function and method names in expressions must be literal; a `${` in call-name position is a computed-name error. Nested references in an index or argument, such as `${v[${i}]}`, are legal.
+9. The header ends at the first function block. Header fields after it, and any other text outside a function block, are errors rather than being ignored. Ordinary Kongue ignores that text with a warning (`ignoring text outside a function block at line N`); manifest mode makes it an error.
+10. Escape sets differ between header values and function bodies. A header value accepts only `\n`, `\r`, `\t`, `\\`, `\"` and `\'`; any other escape, `\$` included, is an error, so a manifest writes a literal dollar sign unescaped, as in `description: "costs $5"`. In a function body `\$` is a literal dollar sign that is never resolved, as in ordinary Kongue. Triple-quoted strings are raw: backslashes, quotes and `#` are kept as written, and `\$` still produces a literal dollar.
 
 Manifest mode also supports a multi-argument `spawn` expression:
 
@@ -244,6 +264,8 @@ build {
 Variables can be manipulated directly within strings using object-style methods. This is particularly useful for constructing source URLs that require specific version formatting (e.g., extracting "Major.Minor" from a full version string). You can also use inline exec to execute commands and use their output or exit code.
 
 The syntax for manipulation is `${variable.method(arguments)}` or `${exec("command").method()}`.
+The base of a manipulation may be a quoted literal (`${"text"}`) and an index may be a
+reference (`${v[${i}]}`); both are resolved before use.
 
 **Note**: Global variables (defined at the top of the kongue script) cannot use exec directly. Exec can only be used within function blocks (like `build`, `prepare`, `package`, etc.) or inside custom functions.
 
@@ -273,13 +295,21 @@ The syntax for manipulation is `${variable.method(arguments)}` or `${exec("comma
 
 * **exec(command).output()**
   Executes a shell command and returns its output. Can be used in conditionals, variable assignments, and string interpolation. Only works within function blocks, not in global variable definitions.
-  * *Example:* `build { if ${exec("test -f config.h").output()} { print "config.h exists" } }`
+  * *Example:* `build {` followed by `if ${exec("test -f config.h").output()} {`, then `print "config.h exists"`, with each body closer `}` on its own line.
   * `${exec("ls -1 | head -n 1").output()}` returns the first line of directory listing
 
 * **exec(command).exit()**
   Executes a shell command and returns its exit code (0 for success, non-zero for failure). Can be used in conditionals and comparisons. Only works within function blocks, not in global variable definitions.
-  * *Example:* `build { if ${exec("test -f config.h").exit()} == 0 { print "config.h exists" } }`
+  * *Example:* `build {` followed by `if ${exec("test -f config.h").exit()} == 0 {`, then `print "config.h exists"`, with each body closer `}` on its own line.
   * `${exec("ls nonexistent").exit()}` returns a non-zero exit code if the file doesn't exist
+
+`exec(...)` takes one argument, a shell command as written:
+`${exec("ls -1 | head -n 1").output()}`. Additional arguments are the words of
+that command, each quoted before the shell sees it, so
+`${exec("sh", "-c", "ls | head")}` runs `sh -c 'ls | head'`. A `${...}` that is not
+a variable, a literal or `exec(...)` is reported when it is evaluated. After
+`exec(...)` only `.output()` and `.exit()` are valid; a method that does not exist,
+and an `exec` suffix that is neither, is reported rather than silently dropped.
 
 ### EXAMPLES
 Combining methods to construct complex URLs:
@@ -302,6 +332,12 @@ build {
     print "First file: $first_file"
 }
 ```
+
+An assignment value may be the whole `${...}` expression written without quotes; the
+`}` that closes the expression closes only the expression, never the surrounding
+block. The quoted form is equivalent. A `${...}` must close on the line where it
+opens, before any newline; an unterminated `${` is a parse error. A closing `}`
+on the same line as a statement is not the end of the expression.
 
 ## FOR LOOPS
 For loops can be used inside all functions. You can access all variables defined in the script.
@@ -336,7 +372,7 @@ package {
     }
     
     # Iterate over a variable that contains newline-separated values
-    local items: "${exec(\"ls -1\").output()}"
+    local items = ${exec("ls -1").output()}
     for item in "$items" {
         print "Item: $item"
     }
@@ -365,6 +401,9 @@ package {
 }
 ```
 
+`continue` and `break` take no arguments; anything after them on the line is an
+error.
+
 ## BUILTIN COMMANDS
 These are the built-in commands available in all kongue environments:
 
@@ -380,18 +419,88 @@ These are the built-in commands available in all kongue environments:
 * **continue**: Skip to the next iteration in a for loop. Usage: `continue`
 * **break**: Exit from a for loop immediately. Usage: `break`
 
+For `local`, `global` and `env`, `[VALUE]` may be a quoted string, a `$variable`
+reference, or one unquoted `${...}` expression.
+
 See **STRINGS** for information on multi-line content.
 
 The rest of the shell commands (should you need them) can only be accessed using the `exec` parameter.
 
+## SHELL VARIABLES IN COMMANDS
+The text of an `exec` command is shell text, so it may use the shell's own variables
+alongside Kongue's. A `$name` or `${name}` reference is resolved by Kongue when the
+name is one Kongue knows -- a header variable, a `local`, `global` or `env` variable,
+a built-in such as `$ROOT`, `$DESTDIR` or `$SRCDIR`, or a name in the environment
+Kongue was started with. When the embedder enables `ExecutionContext.shellVariables`
+(as kpkg run3 does), a reference to any other name is left exactly as written for the
+shell to expand, and the shell's positional and special parameters (`$1`, `$@`,
+`$?`, `$#`, `$$`) are always left alone. With the default `shellVariables = false`,
+an unknown name resolves to the empty string instead; manifest and lifecycle
+callers use that exact-resolution mode.
+
+```bash
+build {
+    exec "sh -c 'X=1 && echo $X'"       # the shell prints 1
+    exec "for f in a b; do echo $f; done"
+    exec "awk '{print $1}' file"
+    exec "make CXXFLAGS=\"${CXXFLAGS} -D_FILE_OFFSET_BITS=64\""
+}
+```
+
+Because `$` is also the interpolation character, write `\$` for a literal dollar sign
+that must reach the shell unexpanded (see CUSTOM FUNCTIONS for the same escape in a
+`print`). An unescaped `$HOME` that Kongue does not define is left for the shell;
+an escaped one is not:
+
+```bash
+build {
+    exec "echo $HOME"    # the shell expands HOME
+    exec "echo \$HOME"   # the shell prints the six characters $HOME
+}
+```
+
+The shell's own `$$` remains a process-id expansion. Kongue protects an original
+`$$` pair from its variable passes, including `$$name`, and restores it before
+the command reaches the shell. Shell parameter transforms such as `${name@Q}` are
+left for the shell in `exec`; outside command text Kongue reports them as
+unsupported rather than dropping the suffix.
+
+Outside `exec` -- in `print`, in a condition, in an assignment or in `write`/`append`
+content -- a reference to an unknown name still resolves to the empty string, which is
+what MANIFEST MODE requires.
+
+In ordinary Kongue -- recipes, kpkg -- `\$` is a literal dollar everywhere a quoted
+string is read, header values included, so a recipe can write a URL or a description
+that contains a dollar:
+
+```bash
+description: "costs \$5"
+sources:
+    - "https://example.org/\${version}.tar.xz"   # a literal $ for the server
+```
+
+Manifest mode differs (see MANIFEST MODE, rule 10): there a header value accepts only
+the escapes `\n`, `\r`, `\t`, `\\`, `\"` and `\'`, so `\$` in a header value is
+rejected as an error and a manifest writes the dollar sign bare:
+
+```bash
+description: "costs $5"
+```
+
+In a function body, in manifest mode or not, `\$` stays a literal dollar that is
+never resolved.
+
 ## STRINGS
 Strings can be enclosed in double quotes (`"`) or single quotes (`'`). 
 
-For multi-line strings, use triple quotes (`"""`).
+For multi-line strings, use triple quotes (`"""`). They are raw: backslashes
+and quotes are kept verbatim, and `#` inside them is text rather than a comment.
+Interpolations are still resolved.
 
 ```bash
 write "file.txt" """
 Line 1
+# not a comment
 Line 2
 """
 ```
@@ -404,13 +513,24 @@ Line 2
 Users can define their own reusable functions to avoid repetition. These function blocks follow the same syntax as lifecycle functions (like `build` or `prepare`) but require the `func` keyword.
 
 ### SYNTAX
-Custom functions are defined at the top level of the script. They use standard POSIX-like shell argument handling (`$1`, `$2`, `$@`).
+Custom functions are defined at the top level of the script. In Kongue text
+(`print`, conditions, assignments) `$1`, `$2` and `$@` refer to the arguments
+the caller passed to the function:
 
 ```bash
 func test_function {
     print "Hello $1"
 }
 ```
+
+In `exec` command text, however, positional and special parameters belong to the
+shell: `exec "awk '{print $1}' file"` keeps `$1` for `awk` even inside a custom
+function. Use `\$` when a dollar sign must be literal in either context.
+
+A non-empty function or `func` body must close with `}` on a line of its own. A
+`}` written after a statement is an error, because the statements below it would
+silently stop being part of the function. An empty body may still be written
+inline, as in `build {}` or `func noop {}`.
 
 ### USAGE
 Once defined, custom functions can be called inside any other function block (`build`, `prepare`, `package`, etc.) by simply typing their name and arguments.
@@ -436,6 +556,30 @@ func test_variables {
     exec "echo you know this is a \$EXAMPLE right?"
 }
 ```
+
+## EMBEDDER HOOKS
+An embedder can replace or observe built-in behaviour through fields on
+`ExecutionContext`. All callbacks use the Nim `nimcall` convention.
+
+* `execHook`: `proc(ctx: ExecutionContext, command: string, silent: bool): tuple[output: string, exitCode: int]` runs one shell command; its result is reported to command-result hooks.
+* `macroHook`: `proc(ctx: ExecutionContext, name: string, args: seq[string]): int` handles a `macro` statement and returns its exit status.
+* `writeHook`: `proc(ctx: ExecutionContext, path, content: string): int` replaces the file write performed by `write`.
+* `appendHook`: `proc(ctx: ExecutionContext, path, content: string): int` replaces the file append performed by `append`.
+* `commandResultHook`: `proc(output: string, exitCode: int)` is the legacy command-result observer.
+* `commandResultContextHook`: `proc(ctx: ExecutionContext, output: string, exitCode: int)` is the context-aware observer.
+
+`write` and `append` normalize the path before calling a file hook: a relative
+path is resolved against `ctx.currentDir`, while an absolute path is passed
+through unchanged. Kongue itself applies no further confinement; an embedder
+that needs a sandbox must validate the received path and enforce it in its
+hook. Content is decoded and interpolated before the call.
+
+A file hook returns `0` on success and any non-zero value on failure. A failed
+`write` or `append` is an error: the statement returns that non-zero code and
+execution of the enclosing function stops. An exception raised by a hook is
+reported and treated the same way. Without a hook, Kongue writes to the local
+filesystem; an `IOError` is reported and also produces a non-zero result.
+`ExecHook` similarly returns `exitCode`, which becomes the result of `exec`.
 
 # NAMING CONVENTIONS
 Kongue variables are case-insensitive and support multiple naming styles:

@@ -1,6 +1,6 @@
 ## Enabled-state storage (jumpstart-cores §§9, 21.14, 27.5).
 import std/[algorithm, os, posix, sequtils, strutils, tempfiles, unittest]
-import ../../../../jumpstart/cores/manifest/discovery, ../../../../jumpstart/cores/lifecycle/state
+import ../../../../jumpstart/cores/manifest/[discovery, modes], ../../../../jumpstart/cores/lifecycle/state
 import jumpstartcore/errors
 
 proc flock(fd: cint; operation: cint): cint {.importc, header: "<sys/file.h>".}
@@ -74,6 +74,122 @@ suite "state: uninitialized and materialization":
     privateDir(base / "enabled")
     check stateCode(proc() = discard readEnabledState(pathsIn(base))) == ecState
     check stateCode(proc() = enableCore(pathsIn(base), "x")) == ecState
+
+suite "state: site default enabled cores":
+  proc userPaths(base: string): StatePaths =
+    result = pathsIn(base / "config" / "cores")
+    result.userDefaultEnabledDir = base / "site" / "enabled"
+    result.userDefaultOwner = me      # root in production
+
+  proc site(base: string; names: varargs[string]) =
+    createDir(base / "site" / "enabled")
+    setFilePermissions(base / "site" / "enabled", {fpUserRead, fpUserWrite, fpUserExec,
+      fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+    for name in names: marker(base / "site" / "enabled", name)
+
+  test "an absent site directory leaves exactly {serviceHandler}":
+    let base = newBase("jump-site-")
+    defer: removeDir(base)
+    let s = readEnabledState(userPaths(base))
+    check not s.initialized
+    check s.enabled == @["serviceHandler"]
+    check s.userDefaultError == ""
+    check listing(base).len == 0
+
+  test "valid site markers join {serviceHandler} for an uninitialized user":
+    let base = newBase("jump-site-")
+    defer: removeDir(base)
+    site(base, "systemd", "openrc")
+    let s = readEnabledState(userPaths(base))
+    check not s.initialized
+    check s.enabled == @["openrc", "serviceHandler", "systemd"]
+    check s.userDefaultError == ""
+    check readUserDefaults(base / "site" / "enabled", me) == @["openrc", "systemd"]
+    check not dirExists(base / "config")         # nothing created by a read
+
+  test "an invalid site directory is reported and falls back to {serviceHandler}":
+    for bad in ["name", "content", "symlink", "mode", "owner", "notdir"]:
+      let base = newBase("jump-site-")
+      let dir = base / "site" / "enabled"
+      site(base, "systemd")
+      var paths = userPaths(base)
+      case bad
+      of "name": marker(dir, "9bad")
+      of "content": writeFile(dir / "systemd", "x")
+      of "symlink": createSymlink(dir / "systemd", dir / "other")
+      of "mode":
+        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec, fpGroupWrite,
+          fpGroupRead, fpGroupExec})
+      of "owner": paths.userDefaultOwner = Uid(int(me) + 1)
+      of "notdir":
+        removeDir(dir)
+        writeFile(dir, "")
+      else: discard
+      let s = readEnabledState(paths)
+      check not s.initialized
+      check s.enabled == @["serviceHandler"]
+      check s.userDefaultError.len > 0
+      check dir in s.userDefaultError
+      removeDir(base)
+
+  test "a user's own initialized state wins over the site defaults":
+    let base = newBase("jump-site-")
+    defer: removeDir(base)
+    site(base, "systemd")
+    let paths = userPaths(base)
+    privateDir(base / "config")
+    privateDir(base / "config" / "cores")
+    privateDir(paths.enabledDir)
+    marker(paths.enabledDir, "serviceHandler")
+    let s = readEnabledState(paths)
+    check s.initialized
+    check s.enabled == @["serviceHandler"]
+    # Even an invalid site directory is not consulted then.
+    marker(base / "site" / "enabled", "9bad")
+    check readEnabledState(paths).userDefaultError == ""
+
+  test "the first change materializes the effective set, site defaults included":
+    let base = newBase("jump-site-")
+    defer: removeDir(base)
+    site(base, "systemd")
+    let paths = userPaths(base)
+    let cores = found(("systemd", newSeq[string]()), ("demo", newSeq[string]()))
+    # Enabling a site default changes nothing and writes nothing.
+    enableCore(paths, "systemd", cores)
+    check not dirExists(base / "config")
+    enableCore(paths, "demo", cores)
+    check readEnabledState(paths).initialized
+    check listing(paths.enabledDir) == @["demo", "serviceHandler", "systemd"]
+    # The user can still disable a site default; the site marker stays.
+    disableCore(paths, "systemd", cores)
+    check readEnabledState(paths).enabled == @["demo", "serviceHandler"]
+    check fileExists(base / "site" / "enabled" / "systemd")
+
+  test "disabling a site default first materializes the rest":
+    let base = newBase("jump-site-")
+    defer: removeDir(base)
+    site(base, "systemd", "openrc")
+    let paths = userPaths(base)
+    let cores = found(("systemd", newSeq[string]()), ("openrc", newSeq[string]()))
+    checkDisableCore(paths, "systemd", cores)    # dry run: nothing written
+    check not dirExists(base / "config")
+    disableCore(paths, "systemd", cores)
+    check listing(paths.enabledDir) == @["openrc", "serviceHandler"]
+
+  test "system mode never reads the site directory":
+    let base = newBase("jump-site-")
+    defer: removeDir(base)
+    site(base, "systemd")
+    var roots = defaultCorePathRoots()
+    roots.systemConfigRoot = base / "etc"
+    roots.userDefaultEnabledRoot = base / "site" / "enabled"
+    let system = statePathsFor(pathsFor(cmSystem, 0, roots = roots), me, me)
+    check system.userDefaultEnabledDir == ""
+    check readEnabledState(system).enabled == @["serviceHandler"]
+    let user = statePathsFor(pathsFor(cmUser, 1000, base / "home", roots = roots), me, me)
+    check user.userDefaultEnabledDir == base / "site" / "enabled"
+    check user.enabledDir == base / "home/.config/jumpstart/cores/enabled"
+    check readEnabledState(user).enabled == @["serviceHandler", "systemd"]
 
 suite "state: enable and disable":
   test "enable and disable are idempotent and write nothing when unchanged":

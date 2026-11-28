@@ -15,6 +15,15 @@ proc writeStatus(ctx: NativeContext; name, text: string) =
   except CatchableError as e:
     warn "Could not write status of " & name & ": " & e.msg
 
+proc scheduleRestart(ctx: NativeContext; record: ServiceRecord) =
+  ## Queue an automatic restart for a service whose main process exited on its
+  ## own. A requested stop, a oneshot, and `restart: "no"` never restart;
+  ## `on-failure` only restarts a non-zero exit code.
+  if record.restart == rpNo or record.requestedStop: return
+  if record.oneshot: return
+  if record.restart == rpOnFailure and record.exitCode == 0: return
+  record.restartDueMs = restartNowMs() + int64(record.restartDelayMs)
+
 proc onServiceExit*(ctx: NativeContext; record: ServiceRecord;
                     status: ChildStatus) =
   ## Reaper callback for a service's main process.
@@ -23,6 +32,7 @@ proc onServiceExit*(ctx: NativeContext; record: ServiceRecord;
   record.exitCode = shellExitCode(status)
   record.exitSeq = ctx.nextSequence()
   ctx.recordServiceExit(record.name, record.requestedStop)
+  ctx.scheduleRestart(record)
   if record.exitCode == 0:
     if record.postCommand.len > 0:
       record.postRunning = true

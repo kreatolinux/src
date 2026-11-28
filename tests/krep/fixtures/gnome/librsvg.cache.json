@@ -1,0 +1,36 @@
+[
+ 4,
+ {
+  "librsvg": {
+   "2.62.4": {
+    "tar.xz": "2.62/librsvg-2.62.4.tar.xz"
+   },
+   "2.62.90": {
+    "tar.xz": "2.62/librsvg-2.62.90.tar.xz"
+   },
+   "2.62.91": {
+    "tar.xz": "2.62/librsvg-2.62.91.tar.xz"
+   },
+   "2.63.0": {
+    "tar.xz": "2.63/librsvg-2.63.0.tar.xz"
+   },
+   "2.63.1": {
+    "tar.xz": "2.63/librsvg-2.63.1.tar.xz"
+   },
+   "2.63.2": {
+    "tar.xz": "2.63/librsvg-2.63.2.tar.xz"
+   },
+   "2.63.3": {
+    "tar.xz": "2.63/librsvg-2.63.3.tar.xz"
+   },
+   "2.63.4": {
+    "tar.xz": "2.63/librsvg-2.63.4.tar.xz"
+   },
+   "2.7.0.tar.gz": {},
+   "2.9.5": {
+    "tar.bz2": "2.9/librsvg-2.9.5.tar.bz2",
+    "tar.gz": "2.9/librsvg-2.9.5.tar.gz"
+   }
+  }
+ }
+]

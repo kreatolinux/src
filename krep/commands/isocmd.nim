@@ -1,6 +1,7 @@
 ## Live ISO command. All assembly runs in a private workspace without mounts.
 import std/[os, strutils]
-import ../modules/[resources, isobuilder, isoprocess, erofsimage, bootconfig]
+import ../modules/[resources, isobuilder, isoprocess, erofsimage, bootconfig,
+    isotrim]
 import ../../common/logging
 
 proc runIso*(rootfs: string, output: string, init = "/sbin/init",
@@ -8,22 +9,40 @@ proc runIso*(rootfs: string, output: string, init = "/sbin/init",
                  kernelImage = "",
              initramfs = "", workDir = "", imageSizeMiB = 0,
              clearRootPassword = false, name = "", overwrite = false,
-             initramfsGenerator = "dracut") =
+             initramfsGenerator = "dracut", trim = "none", firmware = "",
+             squashfsCompression = "", squashfsBlockSize = "",
+             squashfsCompressionLevel = "") =
   ## Build a live ISO from a rootfs directory or tarball, without modifying the host.
   validateIsoGenerator(initramfsGenerator)
+  let resources = resolveResourceDir("iso", dataDir)
+  # Trim policy (krep/data/iso/trim/<name>.kg or a file); explicit options
+  # override the policy's firmware mode and squashfs settings.
+  var trimPolicy = resolveTrimPolicy(trim, resources)
+  if firmware.len > 0: trimPolicy.firmware = parseFirmwareMode(firmware)
+  if trimPolicy.firmware == fwTrim and trimPolicy.firmwareExclude.len == 0:
+    raise newException(ValueError,
+        "--firmware trim needs a trim policy with firmware_exclude (e.g. --trim live)")
+  if squashfsCompression.len > 0:
+    if squashfsCompression != trimPolicy.squashfsCompression:
+      trimPolicy.squashfsCompressionLevel = ""
+    trimPolicy.squashfsCompression = squashfsCompression
+  if squashfsBlockSize.len > 0: trimPolicy.squashfsBlockSize = squashfsBlockSize
+  if squashfsCompressionLevel.len > 0:
+    trimPolicy.squashfsCompressionLevel = squashfsCompressionLevel
   if hostOS != "linux":
     raise newException(OSError, "ISO assembly requires Linux; help and unit tests work on other hosts")
   if not isAdmin():
     raise newException(OSError, "ISO assembly requires root to preserve rootfs ownership and device nodes")
   let options = IsoOptions(rootfs: absolutePath(rootfs), output: absolutePath(
-      output), resources: resolveResourceDir("iso", dataDir), init: init,
+      output), resources: resources, init: init,
       grubConfig: (if grubConfig.len > 0: absolutePath(grubConfig) else: ""),
       kernelVersion: kernelVersion, kernelImage: kernelImage,
       initramfs: (if initramfs.len > 0: absolutePath(initramfs) else: ""),
       workDir: (if workDir.len > 0: absolutePath(workDir) else: ""),
       imageSizeMiB: imageSizeMiB, clearRootPassword: clearRootPassword,
       name: name, overwrite: overwrite,
-      initramfsGenerator: parseGenerator(initramfsGenerator))
+      initramfsGenerator: parseGenerator(initramfsGenerator),
+      trim: trimPolicy)
   validateIsoOptions(options)
   var missing: seq[string]
   for tool in requiredIsoTools(options):

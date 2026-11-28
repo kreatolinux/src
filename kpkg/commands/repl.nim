@@ -8,8 +8,8 @@ import ../../common/logging
 import ../modules/config
 import ../modules/sqlite
 import ../modules/overrides
-import ../modules/downloader
 import ../modules/dephandler
+import ../modules/arch
 import ../modules/run3/run3
 import rdstdin
 when not defined(windows) and not defined(genode):
@@ -285,7 +285,8 @@ proc get(args: seq[string]) =
                   ignoreInit: false,
                   ignoreCircularDeps: true,
                   forceInstallAll: showAll,
-                  init: ""
+                  init: "",
+                  targetArch: hostArch()
               )
 
               var graph: dependencyGraph

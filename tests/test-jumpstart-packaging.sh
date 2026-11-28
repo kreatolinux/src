@@ -103,6 +103,18 @@ test -x "$tmp/stage/usr/lib/security/pam_jumpstart.so" || fail 'PAM module not i
 # §25 does not ask the package to create the core root (a missing root
 # contributes nothing, §8.2); extension packages create their own directory.
 test ! -e "$tmp/stage/usr/lib/jumpstart/cores" || fail 'core root must not be created'
+# §21.6: the plain power commands are links to jumpctl.
+for name in poweroff reboot halt; do
+  test -L "$tmp/stage/usr/bin/$name" || fail "$name is not a link"
+  test "$(readlink "$tmp/stage/usr/bin/$name")" = jumpctl \
+    || fail "$name does not link to jumpctl"
+done
+test "$(readlink "$tmp/stage/usr/bin/init")" = jumpstart || fail 'init does not link to jumpstart'
+# Images boot init=/sbin/init (krep/kickoff default), so the package must
+# provide that spelling too -- including on a usr-merged rootfs where /sbin
+# resolves through /usr.
+test "$(readlink "$tmp/stage/sbin/init")" = /usr/bin/jumpstart \
+  || fail '/sbin/init does not link to jumpstart'
 
 # make passes its LIBDIR through to the compiled-in define.
 : > "$tmp/nim.log"

@@ -8,12 +8,12 @@ import ../../common/logging
 import sequtils
 import strutils
 import runparser
+import arch
 import commonTasks
 import commonPaths
 import algorithm
 import std/json
 import versioncmp
-import gitutils
 import telemetry/main as telemetry
 
 type
@@ -39,6 +39,7 @@ type
         commit*: string     ## Commit hash for commit-based builds
         commitRepo*: string ## The repo that was checked out to the commit
         headRunfileCache*: Table[string, runFile] ## Cached runfiles at HEAD (before checkout)
+        targetArch*: string ## Normalized target arch for per-arch runfile keys
         bootstrapSatisfied*: HashSet[string]
         bootstrapSatisfiedEdges*: HashSet[DependencyEdge]
 
@@ -51,6 +52,13 @@ type
         nodes*: Table[string, resolvedPackage]
         edges*: Table[string, seq[string]]
 
+proc effectiveArch*(targetArch: string): string =
+    ## Empty means "host architecture"; anything else is normalized so
+    ## `amd64`/`x86_64` and `arm64`/`aarch64` compare equal.
+    if targetArch.len == 0:
+        return hostArch()
+    normalizeArch(targetArch)
+
 proc packageToRunFile(package: Package): runFile =
     ## Converts package to runFile. Not all variables are available.
     return runFile(pkg: package.name, version: package.version,
@@ -58,11 +66,12 @@ proc packageToRunFile(package: Package): runFile =
             epoch: package.epoch, deps: package.deps.split("!!k!!"),
             bdeps: package.bdeps.split("!!k!!"), bsdeps: @[])
 
-proc hasCachedBuild(pkg: string, repo: string, root: string): bool =
+proc hasCachedBuild(pkg: string, repo: string, root: string,
+        targetArch = ""): bool =
     ## Check if a package has a cached build tarball available
     try:
         let target = kpkgTarget(root)
-        let pkgrf = parseRunfile(repo&"/"&pkg)
+        let pkgrf = parseRunfile(repo&"/"&pkg, arch = effectiveArch(targetArch))
         let cachePath = kpkgArchivesDir&"/system/"&target&"/"&pkg&"-"&pkgrf.versionString&".kpkg"
         let exists = fileExists(cachePath)
         debug "dephandler: hasCachedBuild for '"&pkg&"': target="&target&", version="&pkgrf.versionString&", path="&cachePath&", exists="&($exists)
@@ -96,7 +105,8 @@ proc resolvePackageRepo(pkg: string, chkInstalledDirInstead: bool,
 
     return (repo: repo, name: name, version: version)
 
-proc loadPackageMetadata(name: string, repo: string, root: string): runFile =
+proc loadPackageMetadata(name: string, repo: string, root: string,
+        targetArch = ""): runFile =
     ## Load package metadata from repository or installed database
 
     if repo == "local":
@@ -104,7 +114,7 @@ proc loadPackageMetadata(name: string, repo: string, root: string): runFile =
         return packageToRunFile(getPackage(name, root))
     else:
         debug "dephandler: parseRunfile ran, loadPackageMetadata, repo: '"&repo&"', pkg: '"&name&"'"
-        return parseRunfile(repo&"/"&name)
+        return parseRunfile(repo&"/"&name, arch = effectiveArch(targetArch))
 
 proc loadPackageMetadataCommitAware*(name: string, repo: string,
                                       ctx: dependencyContext): runFile =
@@ -124,16 +134,16 @@ proc loadPackageMetadataCommitAware*(name: string, repo: string,
     # If no commit context, use normal loading
     if ctx.commit == "" or ctx.commitRepo == "":
         debug "dephandler: No commit context, using normal loadPackageMetadata"
-        return parseRunfile(repo&"/"&name)
+        return parseRunfile(repo&"/"&name, arch = ctx.targetArch)
 
     # If package is in a different repo than the commit repo, use HEAD version
     if repo != ctx.commitRepo:
         debug "dephandler: Package '"&name&"' is in different repo ('"&repo&"' vs commit repo '"&ctx.commitRepo&"'), using HEAD"
-        return parseRunfile(repo&"/"&name)
+        return parseRunfile(repo&"/"&name, arch = ctx.targetArch)
 
     # Package is in the commit repo - compare versions
     # Current state is at commit (repo is checked out)
-    let commitRf = parseRunfile(repo&"/"&name)
+    let commitRf = parseRunfile(repo&"/"&name, arch = ctx.targetArch)
     let commitVersion = commitRf.versionString
 
     # Get HEAD version from cache
@@ -184,7 +194,18 @@ proc validatePackage(pkg: string, repo: string, root: string): bool =
 
     return true
 
-proc checkVersions(root: string, dependency: string, repo: string, split = @[
+proc dependencyName*(dependency: string): string =
+    ## Dependency name with any version constraint removed
+    ## ("gtk4>=4.23.1" -> "gtk4").
+    let dep = dependency.strip()
+    for op in ["<=", ">=", "<", ">", "="]:
+        let idx = dep.find(op)
+        if idx > 0:
+            return dep[0 ..< idx].strip()
+    return dep
+
+proc checkVersions(root: string, dependency: string, repo: string,
+        targetArch = "", split = @[
         "<=", ">=", "<", ">", "="]): seq[string] =
     ## Check version requirements on dependency
 
@@ -203,7 +224,7 @@ proc checkVersions(root: string, dependency: string, repo: string, split = @[
                     r = findPkgRepo(r)
 
                 debug "dephandler: parseRunfile ran, checkVersions"
-                deprf = parseRunfile(r&"/"&dSplit[0]).versionString
+                deprf = parseRunfile(r&"/"&dSplit[0], arch = effectiveArch(targetArch)).versionString
 
             let warnName = "Required dependency version for "&dSplit[
                     0]&" not found, upgrading"
@@ -377,7 +398,7 @@ proc buildDependencyGraph*(pkgs: seq[string], ctx: dependencyContext,
                     continue
 
                 # Check version requirements
-                let chkVer = checkVersions(ctx.root, bdep, repo)
+                let chkVer = checkVersions(ctx.root, bdep, repo, ctx.targetArch)
                 let depName = chkVer[1]
 
                 # Preserve installed-package behavior, except for an exact edge
@@ -427,7 +448,7 @@ proc buildDependencyGraph*(pkgs: seq[string], ctx: dependencyContext,
                     continue
 
                 # Check version requirements
-                let chkVer = checkVersions(ctx.root, dep, repo)
+                let chkVer = checkVersions(ctx.root, dep, repo, ctx.targetArch)
                 let depName = chkVer[1]
 
                 # Preserve installed-package behavior, except for an exact edge
@@ -664,7 +685,8 @@ proc dephandler*(pkgs: seq[string], ignoreDeps = @["  "],
                         useBootstrap = false, ignoreCircularDeps = false,
                         useCacheIfAvailable = false,
                         commit = "", commitRepo = "",
-                        headRunfileCache = initTable[string, runFile]()): seq[string] =
+                        headRunfileCache = initTable[string, runFile](),
+                        targetArch = ""): seq[string] =
     ## Takes packages and returns what to install in correct dependency order
     ## When isBuild = true, returns both build dependencies and runtime dependencies in correct order
     ##
@@ -672,6 +694,8 @@ proc dephandler*(pkgs: seq[string], ignoreDeps = @["  "],
     ## - commit: The commit hash being built from
     ## - commitRepo: The repo path that was checked out to the commit
     ## - headRunfileCache: Cached runfiles from HEAD (before checkout)
+    ##
+    ## targetArch selects `depends_<arch>`/`build_depends_<arch>`; empty means host.
 
     # Build dependency context
     var init = ""
@@ -689,7 +713,8 @@ proc dephandler*(pkgs: seq[string], ignoreDeps = @["  "],
         init: init,
         commit: commit,
         commitRepo: commitRepo,
-        headRunfileCache: headRunfileCache
+        headRunfileCache: headRunfileCache,
+        targetArch: effectiveArch(targetArch)
     )
 
     # Build the dependency graph
@@ -723,7 +748,8 @@ proc dephandlerWithGraph*(pkgs: seq[string], ignoreDeps = @["  "],
                          commit = "", commitRepo = "",
                          headRunfileCache = initTable[string, runFile](),
                          bootstrapSatisfied = initHashSet[string](),
-                         bootstrapSatisfiedEdges = initHashSet[DependencyEdge]()): (seq[
+                         bootstrapSatisfiedEdges = initHashSet[DependencyEdge](),
+                         targetArch = ""): (seq[
                                 string],
                         dependencyGraph, SortResult) =
     ## Takes packages and returns what to install in correct dependency order PLUS the dependency graph
@@ -735,6 +761,8 @@ proc dephandlerWithGraph*(pkgs: seq[string], ignoreDeps = @["  "],
     ## - commit: The commit hash being built from
     ## - commitRepo: The repo path that was checked out to the commit
     ## - headRunfileCache: Cached runfiles from HEAD (before checkout)
+    ##
+    ## targetArch selects `depends_<arch>`/`build_depends_<arch>`; empty means host.
 
     # Build dependency context
     var init = ""
@@ -753,6 +781,7 @@ proc dephandlerWithGraph*(pkgs: seq[string], ignoreDeps = @["  "],
         commit: commit,
         commitRepo: commitRepo,
         headRunfileCache: headRunfileCache,
+        targetArch: effectiveArch(targetArch),
         bootstrapSatisfied: bootstrapSatisfied,
         bootstrapSatisfiedEdges: bootstrapSatisfiedEdges
     )
@@ -809,21 +838,23 @@ proc collectRuntimeDepsFromGraph*(pkgs: seq[string], graph: dependencyGraph,
 proc collectDynamicSandboxDeps*(packageName: string,
         metadataResolver: proc(pkg: string): runFile): seq[string] =
     ## Resolve the sandbox closure when a package was queued after graph creation.
+    ## Version constraints are stripped, so every entry is a package name.
     let metadata = metadataResolver(packageName)
     var deps = metadata.bdeps
     var visited = initHashSet[string]()
 
     proc addRuntimeDeps(pkg: string) =
-        if pkg in visited:
+        let name = dependencyName(pkg)
+        if name.len == 0 or name in visited:
             return
-        visited.incl(pkg)
-        deps.add(pkg)
-        for dep in metadataResolver(pkg).deps:
+        visited.incl(name)
+        deps.add(name)
+        for dep in metadataResolver(name).deps:
             addRuntimeDeps(dep)
 
     for dep in metadata.deps:
         addRuntimeDeps(dep)
-    return deduplicate(deps)
+    return deduplicate(deps.mapIt(dependencyName(it)).filterIt(it.len > 0))
 
 proc resolveBuildOrderImpl(packages: seq[string], ctx: dependencyContext,
                         bootstrap: bool, isInstallDir: bool): (seq[string],
@@ -926,7 +957,8 @@ proc collectInstalledDirectRuntimeDeps*(deps: seq[string],
 
 proc getSandboxDepsFromGraph*(pkg: string, graph: dependencyGraph,
         bootstrap: bool, root: string, forceInstallAll: bool,
-        isInstallDir: bool, ignoreInit: bool): seq[string] =
+        isInstallDir: bool, ignoreInit: bool,
+        targetArch = ""): seq[string] =
     ## Extract sandbox dependencies for a package from the dependency graph
     ## This avoids recalculating dependencies that were already resolved
 
@@ -962,7 +994,7 @@ proc getSandboxDepsFromGraph*(pkg: string, graph: dependencyGraph,
         # will copy each one's registered runtime closure as well.
         sandboxDeps = sandboxDeps & collectInstalledDirectRuntimeDeps(
                 node.metadata.deps,
-                proc(dep: string): string = checkVersions(root, dep, node.repo)[
+                proc(dep: string): string = checkVersions(root, dep, node.repo, targetArch)[
                         1],
                 proc(dep: string): bool = packageExists(dep, root))
 

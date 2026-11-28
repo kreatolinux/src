@@ -101,7 +101,8 @@ proc newContext(): Context =
       systemConfigRoot: root / "etc", systemStateRoot: root / "var",
       systemRuntimeRoot: root / "run", systemCgroupRoot: root / "cgroup",
       systemLogPath: root / "log", systemSocketPath: root / "jumpstart.sock",
-      lingerRoot: root / "etc/users/linger", userCoreRelative: "cores",
+      lingerRoot: root / "etc/users/linger",
+      userDefaultEnabledRoot: root / "etc/users/cores/enabled", userCoreRelative: "cores",
       userConfigRelative: "config", userStateRelative: "state",
       userDataRelative: "data", fallbackRuntimeRelative: "runtime",
       userCgroupRoot: root / "cgroup/users")
@@ -245,13 +246,20 @@ proc discover(ctx: Context): DiscoveryResult =
   except CatchableError as e: fail(ecIo, e.msg)
 
 proc statePaths(ctx: Context): StatePaths =
-  StatePaths(enabledDir: ctx.paths.enabledRoot, lockFile: ctx.paths.stateLock,
-             trustedUid: ctx.trustedUid)
+  ## Same constructor as the daemon's, so jumpctl and the daemon agree on the
+  ## effective set, including the user-mode site defaults. Their owner is
+  ## root, or the test user in test builds.
+  statePathsFor(ctx.paths, ctx.trustedUid, ctx.systemOwner)
 
-proc enabledNames(ctx: Context): seq[string] =
-  try: readEnabledState(ctx.statePaths).enabled
+proc readState(ctx: Context): EnabledState =
+  try: result = readEnabledState(ctx.statePaths)
   except CoreError as e: fail(e)
   except CatchableError as e: fail(ecIo, e.msg)
+  if result.userDefaultError.len > 0:
+    stderr.writeLine("jumpctl: warning: " & result.userDefaultError)
+
+proc enabledNames(ctx: Context): seq[string] =
+  ctx.readState().enabled
 
 proc findCore(found: DiscoveryResult; name: string): DiscoveredCore =
   ## The discovered, valid core `name`, or the error that rejected it.
@@ -431,6 +439,28 @@ proc cmdHalt() =
   ## Halt the system.
   started(); newContext().transact(command(ccHalt))
 
+# Invoked as poweroff, reboot, or halt (§21.6). The jumpstart package installs
+# those three names as links to jumpctl: on an image without a systemd-style
+# core nothing else would start the shutdown, and busybox's applets signal PID 1
+# with init's own convention instead (§20.8). Options are accepted and ignored,
+# the way busybox's commands take `-f`, `-n` and `-p`.
+
+proc runAsPowerCommand*(): bool =
+  ## True when jumpctl was invoked as a power command, which it then performs.
+  let invoked = extractFilename(paramStr(0))
+  if invoked notin ["poweroff", "reboot", "halt"]: return false
+  for i in 1 .. paramCount():
+    if paramStr(i) in ["-h", "--help"]:
+      echo "Usage: " & invoked & " [--help]"
+      echo invoked & " is jumpctl " & invoked & ": it starts the system shutdown"
+      echo "(jumpstart-cores §21.6). Other arguments are ignored."
+      return true
+  case invoked
+  of "poweroff": cmdPoweroff()
+  of "reboot": cmdReboot()
+  else: cmdHalt()
+  true
+
 # ---------------------------------------------------------------------------
 # users (§21.8)
 
@@ -548,6 +578,13 @@ proc cmdCoresReload(core: seq[string]; stop_units = false) =
 
 proc persistCore(ctx: Context; name: string; enabling: bool) =
   let found = ctx.discover()
+  # The first change materializes the effective set, site defaults included;
+  # an invalid site directory is reported, not fatal.
+  try:
+    let current = readEnabledState(ctx.statePaths)
+    if current.userDefaultError.len > 0:
+      stderr.writeLine("jumpctl: warning: " & current.userDefaultError)
+  except CatchableError: discard
   if enabling: enableCore(ctx.statePaths, name, found)
   else: disableCore(ctx.statePaths, name, found)
 
@@ -797,6 +834,7 @@ when isMainModule:
   addExitProc(reportUsageCapture)
   interruptText = diagnostic(ecCancelled, "interrupted") & "\n"
   setControlCHook(onInterrupt)
+  if runAsPowerCommand(): quit(0)
   dispatchMulti(["multi", cmdName = "jumpctl",
     doc = "Control Jumpstart and its cores.\nA UNIT that begins with '-' is accepted only after '--', as in: jumpctl status -- -.mount\n\n"],
     [cmdStart, cmdName = "start", dispatchName = "dStart"],

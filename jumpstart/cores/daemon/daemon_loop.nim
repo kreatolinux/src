@@ -106,6 +106,16 @@ proc loopTurn*(d: Daemon; timeoutMs: int) =
   var fds: seq[TPollfd]
   var pidfds: seq[int]
   var timeout = timeoutMs
+  # Automatic restarts of native units run here, before the poll delay is
+  # chosen, so a due restart shortens it. `runNativeTick` puts the restart in a
+  # pumping native frame: a wait for execPre keeps the loop turning instead of
+  # only draining the reaper. It runs only in a top-level turn and never while
+  # shutting down, so a restart cannot be nested inside another native
+  # operation or bring a unit back while the system goes down.
+  var nativeWakeMs = -1
+  if not d.shutdownRequested and d.nativeStack.len == 0:
+    d.guarded("native restarts"):
+      nativeWakeMs = d.runNativeTick(d.config.native.tick)
   d.guarded("poll set"):
     if not d.transport.isNil: d.transport.pollSet(fds)
     var others: seq[cint]
@@ -130,6 +140,7 @@ proc loopTurn*(d: Daemon; timeoutMs: int) =
         any)
     if timeout < 0 or timeout > IdlePollMs: timeout = IdlePollMs
     if busy and timeout > BusyPollMs: timeout = BusyPollMs
+    if nativeWakeMs >= 0 and timeout > nativeWakeMs: timeout = nativeWakeMs
     if d.readyCalls.len > 0 or
         (d.lifecycleQueue.len > 0 and d.canStartLifecycle() and not d.shutdownRequested):
       timeout = 0

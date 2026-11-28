@@ -10,9 +10,10 @@
 ## registered with the central reaper before it can exit (§15.3) and joins its
 ## unit cgroup before execve (§15.1 rules 6, 8).
 import std/[cmdline, monotimes, options, os, posix, strutils, tables, times]
+import ../configParser
 import jumpstartcore/[cgroups, reaper, spawn]
 
-export options, reaper, spawn
+export options, reaper, spawn, configParser
 
 type
   ServiceRecord* = ref object
@@ -29,6 +30,10 @@ type
     cgroup*: string           ## units/UNIT.unit, "" without cgroups.
     startSeq*: int            ## Value of NativeContext.sequence at start.
     exitSeq*: int             ## Value of NativeContext.sequence at exit.
+    restart*: RestartPolicy   ## `restart` of the unit the service came from.
+    restartDelayMs*: int      ## `restart_delay` of that unit.
+    restartDueMs*: int64      ## Monotonic ms of the next automatic restart; 0 = none.
+    generation*: int          ## Bumped by every start/stop; invalidates slow starts.
 
   TimerArgs* = object
     ## Copied into the timer thread. Threadvars such as `sockPath` are empty
@@ -53,6 +58,8 @@ type
     socketPath*: string       ## Control socket, used by timer threads.
     reaper*: Reaper           ## The daemon's single central reaper.
     pump*: proc() {.closure.} ## Deliver pending exits; default drains `reaper`.
+    shouldStop*: proc(): bool {.closure.}
+      ## Daemon shutdown check for waits that re-enter the loop. Nil in tests.
     environment*: seq[EnvPair]   ## Explicit environment of unit processes.
     workingDirectory*: string    ## Working directory of unit processes.
     cgroups*: Option[CoreCgroups] ## cores/serviceHandler/; none without v2.
@@ -61,12 +68,45 @@ type
     execPreTimeoutMs*: int    ## A service's execPre is killed after this long.
     services*: Table[string, ServiceRecord]
     lastExitRequested*: Table[string, bool]
+    generations*: Table[string, int]
+      ## Monotonic start/stop generation of each unit, including ones with no record.
+    restartAttempts*: Table[string, seq[int64]]
+      ## Monotonic ms of each unit's automatic restarts inside the rate window.
     timers*: seq[TimerRecord]
     sequence*: int            ## Monotonic event counter (starts and exits).
 
 const
   DefaultStopTimeoutMs* = 10_000 ## Historical native stop grace period.
   DefaultExecPreTimeoutMs* = 90_000 ## A hung execPre must not hold a unit's lock forever.
+  RestartStartLimitBurst* = 5
+    ## Automatic restarts stop after this many starts of one unit in
+    ## RestartStartLimitWindowMs, so a service that cannot stay up cannot spin.
+  RestartStartLimitWindowMs* = 10_000
+
+proc restartNowMs*(): int64 =
+  ## The clock restart delays and the start-rate window use.
+  getMonoTime().ticks div 1_000_000
+
+proc pruneRestartAttempts*(ctx: NativeContext; name: string; now: int64) =
+  ## Drop the automatic restarts of `name` that fell out of the rate window.
+  var kept: seq[int64]
+  for at in ctx.restartAttempts.getOrDefault(name):
+    if now - at <= RestartStartLimitWindowMs: kept.add at
+  if kept.len == 0: ctx.restartAttempts.del(name)
+  else: ctx.restartAttempts[name] = kept
+
+proc noteRestartAttempt*(ctx: NativeContext; name: string; now: int64) =
+  var attempts = ctx.restartAttempts.getOrDefault(name)
+  attempts.add now
+  ctx.restartAttempts[name] = attempts
+
+proc clearRestartAttempts*(ctx: NativeContext; name: string) =
+  ## An explicit start opens a fresh rate window.
+  ctx.restartAttempts.del(name)
+
+proc cancelRestart*(record: ServiceRecord) =
+  ## A stop, a deactivation, or an explicit start cancels a pending restart.
+  record.restartDueMs = 0
 
 proc newNativeContext*(configRoot, runtimeRoot: string; reaper: Reaper;
                        socketPath = "";
@@ -83,7 +123,9 @@ proc newNativeContext*(configRoot, runtimeRoot: string; reaper: Reaper;
     cgroupSystem: cgroupSystem, stopTimeoutMs: stopTimeoutMs,
     execPreTimeoutMs: execPreTimeoutMs,
     services: initTable[string, ServiceRecord](),
-    lastExitRequested: initTable[string, bool]())
+    lastExitRequested: initTable[string, bool](),
+    generations: initTable[string, int](),
+    restartAttempts: initTable[string, seq[int64]]())
   let r = reaper
   result.pump = proc() = discard r.drain()
 
@@ -114,6 +156,33 @@ proc clearServiceExit*(ctx: NativeContext, serviceName: string) =
 proc findService*(ctx: NativeContext, serviceName: string): ServiceRecord =
   ## nil for a service this daemon never started.
   ctx.services.getOrDefault(serviceName, nil)
+
+proc currentGeneration*(ctx: NativeContext; name: string): int =
+  ## The start/stop generation of `name`, even when it has no live record.
+  ctx.generations.getOrDefault(name, 0)
+
+proc nextServiceGeneration*(ctx: NativeContext; name: string): int =
+  result = currentGeneration(ctx, name) + 1
+  ctx.generations[name] = result
+
+proc invalidateService*(ctx: NativeContext; name: string) =
+  ## A stop, an unload, or an explicit start makes any start already waiting in
+  ## execPre stale: it must not install a record after the newer operation.
+  let record = ctx.findService(name)
+  let generation = ctx.nextServiceGeneration(name)
+  if not record.isNil: record.generation = generation
+
+proc stopping*(ctx: NativeContext): bool =
+  not ctx.shouldStop.isNil and ctx.shouldStop()
+
+proc startStillValid*(ctx: NativeContext; name: string;
+                      observed: ServiceRecord; generation: int): bool =
+  ## Rechecked after execPre, before spawning and before writing status.
+  not ctx.stopping() and ctx.currentGeneration(name) == generation and
+    ctx.findService(name) == observed
+
+proc generationChanged*(ctx: NativeContext; name: string; generation: int): bool =
+  ctx.currentGeneration(name) != generation or ctx.stopping()
 
 proc isRunning*(ctx: NativeContext, serviceName: string): bool =
   let record = ctx.findService(serviceName)

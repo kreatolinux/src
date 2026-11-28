@@ -92,6 +92,17 @@ suite "core operating modes and paths":
     let paths = pathsForPasswd(cmSystem, 0, homeLookup = lookup)
     check paths.mode == cmSystem
 
+  test "site default enabled cores are a user-mode path only":
+    check defaultCorePathRoots().userDefaultEnabledRoot == "/etc/jumpstart/users/cores/enabled"
+    check pathsFor(cmUser, 1000, "/home/alice").userDefaultEnabledRoot ==
+      "/etc/jumpstart/users/cores/enabled"
+    check pathsFor(cmSystem, 0).userDefaultEnabledRoot == ""
+    var roots = defaultCorePathRoots()
+    roots.userDefaultEnabledRoot = "/fixture/etc/users/cores/enabled"
+    check pathsFor(cmUser, 42, "/home/test", roots = roots).userDefaultEnabledRoot ==
+      "/fixture/etc/users/cores/enabled"
+    check pathsFor(cmSystem, 0, roots = roots).userDefaultEnabledRoot == ""
+
   test "invalid path mode inputs fail":
     expect ModeError: discard pathsFor(cmSystem, 1)
     expect ModeError: discard pathsFor(cmUser, 0, "/root")

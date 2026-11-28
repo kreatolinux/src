@@ -2,17 +2,27 @@
 This module is the main module for the builder-ng module.
 ]#
 import os
+import sequtils
 import strutils
 import parsecfg
 import ./types
 import ../config
 import ../../../common/logging
 import ../lockfile
-import posix_utils
 import ../processes
 import ../runparser
+import ../arch
 import ../commonPaths
 import ../commonTasks
+
+proc pruneExcluded*(deps, allDependents, dropped: seq[string]):
+    tuple[deps, dependents: seq[string]] =
+  ## Apply the exclude list to the packages kpkg scheduled by itself.
+  ##
+  ## Only the dependents are pruned: a dropped name that is also a build
+  ## dependency of a requested package must stay in the build order.
+  result.deps = deps
+  result.dependents = allDependents.filterIt(it notin dropped)
 
 proc cleanUp*() {.noconv.} =
   ## Cleans up.
@@ -20,15 +30,12 @@ proc cleanUp*() {.noconv.} =
   quit(0)
 
 proc getArch*(target: string): string =
-  var arch: string
-
-  if target != "default":
-    arch = target.split("-")[0]
-  else:
-    arch = uname().machine
-
-  if arch == "amd64":
-    arch = "x86_64" # For compatibility
+  ## Normalized architecture of a build target ("default" means the host).
+  ##
+  ## This is the value KPKG_ARCH carries and the suffix the per-architecture
+  ## runfile keys (`sources_<arch>`, `depends_<arch>`) are matched against, so
+  ## the spelling comes from modules/arch.nim only.
+  let arch = archNameFromTarget(target)
 
   debug "arch: '"&arch&"'"
 
@@ -217,6 +224,13 @@ proc resolvePaths*(cfg: var BuildConfig, customRepo: string) =
     cfg.actualPackage = lastPathPart(cfg.package)
   else:
     cfg.actualPackage = cfg.package
+    # The requested name is the package identity (linux-headers and atk are
+    # their own packages even though their recipes declare another name), so
+    # only report which recipe and archive name this build uses.
+    let identityNote = recipeIdentityNote(cfg.repo,
+        lastPathPart(cfg.actualPackage))
+    if identityNote.len > 0:
+      info identityNote
 
 
 proc initBuildState*(cfg: BuildConfig): BuildState =
@@ -227,7 +241,9 @@ proc initBuildState*(cfg: BuildConfig): BuildState =
   var pkg: runFile
   try:
     debug "parseRunfile ran from builder"
-    pkg = runparser.parseRunfile(cfg.path)
+    # Resolve per-architecture sources/dependencies for the *target* arch, not
+    # the host: a cross build downloads the target's binary.
+    pkg = runparser.parseRunfile(cfg.path, arch = getArch(cfg.target))
   except CatchableError:
     error("Unknown error while trying to parse package on repository, possibly broken repo?")
     quit(1)

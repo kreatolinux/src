@@ -1,5 +1,7 @@
 import std/[json, net, os, osproc, posix, sequtils, strutils, unittest]
 import ../../jumpstart/pam_jumpstart
+from ../../jumpstart/cores/sessions/session_runtime_linux import UserSocketWaitMs,
+  UserReadyWaitMs
 
 
 proc cExit(code: cint) {.importc: "_exit", header: "<unistd.h>".}
@@ -115,6 +117,11 @@ suite "PAM session identifiers and transport":
 
   test "the module waits longer for an answer than the daemon waits for the user socket":
     check ResponseTimeoutMs > DaemonSocketWaitMs
+    # ...and for the user daemon's readiness after it.
+    check ResponseTimeoutMs > DaemonSocketWaitMs + DaemonReadyWaitMs
+    check ResponseTimeoutMs == 35_000
+    check DaemonSocketWaitMs == UserSocketWaitMs
+    check DaemonReadyWaitMs == UserReadyWaitMs
 
   test "a missing socket fails with a reason":
     var detail = ""

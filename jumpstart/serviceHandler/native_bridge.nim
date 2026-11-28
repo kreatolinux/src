@@ -14,7 +14,7 @@ import ../cores/native/[native_api, native_targets],
   ../cores/lifecycle/routing,
   ../cores/manifest/types
 import jumpstartcore/[cgroups, errors]
-import globalVariables, start, stop, status, status_text
+import globalVariables, restart, start, stop, status, status_text
 import jumpmount/main as jumpmount
 import jumpmount/umount
 import jumptimer/main as jumptimer
@@ -258,7 +258,7 @@ proc startOne(bridge: NativeBridge; name, subsystem: string) =
   ## Start one non-target unit, without its dependencies.
   try:
     case subsystem
-    of "service": bridge.ctx.startService(name)
+    of "service": discard bridge.ctx.startService(name)
     of "mount": bridge.ctx.startMount(name)
     of "timer": bridge.ctx.startTimer(name, bridge.clientVersion)
     else: fail(ecUnsupported, "cannot start " & subsystem & " unit " & name)
@@ -391,6 +391,11 @@ proc activate*(bridge: NativeBridge): JsonNode =
 
 proc deactivate*(bridge: NativeBridge): JsonNode =
   ## `unit.deactivate`: stop every active native unit, in reverse start order.
+  ## Pending automatic restarts are cancelled first, so nothing comes back
+  ## while the units are being stopped.
+  for name, record in bridge.ctx.services:
+    cancelRestart(record)
+    bridge.ctx.invalidateService(name)
   var failed: seq[JsonNode]
   let stopped = bridge.stopUnits(
     deactivationPlan(bridge.startHistory, bridge.activeUnits()), failed)
@@ -586,6 +591,15 @@ proc busy*(bridge: NativeBridge): BusySnapshot =
   BusySnapshot(cgroupAvailable: false, cgroupPopulated: false,
                units: bridge.unitSnapshots())
 
+proc tickRestarts*(bridge: NativeBridge): int =
+  ## The event loop's native tick: restart what is due, report the next delay.
+  try:
+    bridge.ctx.runDueRestarts()
+    bridge.ctx.nextRestartInMs()
+  except CatchableError as e:
+    warn "automatic restart: " & e.msg
+    -1
+
 proc callbacks*(bridge: NativeBridge): ServiceHandlerCallbacks =
   ## Daemon callbacks for an existing bridge. `load` rereads the definitions
   ## and reports their errors (including a reserved `default.kg`) but starts
@@ -598,7 +612,8 @@ proc callbacks*(bridge: NativeBridge): ServiceHandlerCallbacks =
     resolve: proc(name: string): ResolveReply = bridge.resolve(name),
     dispatch: proc(operation, unit: string; args: JsonNode): JsonNode =
       bridge.dispatch(operation, unit, args),
-    units: proc(): seq[UnitSnapshot] = bridge.unitSnapshots())
+    units: proc(): seq[UnitSnapshot] = bridge.unitSnapshots(),
+    tick: proc(): int = bridge.tickRestarts())
 
 proc serviceHandlerCallbacks*(ctx: NativeContext; clientVersion: string;
                               onCreate: proc(bridge: NativeBridge) {.closure.} = nil):
@@ -622,4 +637,6 @@ proc serviceHandlerCallbacks*(ctx: NativeContext; clientVersion: string;
       if bridge.isNil: raise newCoreError(ecCoreUnloaded, "serviceHandler is not loaded")
       bridge.dispatch(operation, unit, args),
     units: proc(): seq[UnitSnapshot] =
-      if bridge.isNil: @[] else: bridge.unitSnapshots())
+      if bridge.isNil: @[] else: bridge.unitSnapshots(),
+    tick: proc(): int =
+      if bridge.isNil: -1 else: bridge.tickRestarts())

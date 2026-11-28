@@ -4,7 +4,8 @@
 ## All destructive operations sit behind `LinuxShutdownSystem`. Production
 ## uses `defaultLinuxShutdownSystem`; tests use recording fakes.
 ##
-## Triggers: signal handlers (SIGTERM, and on PID 1 SIGINT/SIGPWR) and jumpctl
+## Triggers: signal handlers (SIGTERM, and on PID 1 SIGINT/SIGPWR plus the
+## busybox init convention SIGUSR1 = halt, SIGUSR2 = power off) and jumpctl
 ## power commands (`requestShutdownTrigger`) only record the trigger and write
 ## one byte to a non-blocking self-pipe. The event loop polls
 ## `shutdownTriggerFd()` (so a blocking accept restarted by SA_RESTART cannot
@@ -254,6 +255,8 @@ proc linuxShutdownOps*(config: LinuxShutdownConfig;
 var pendingPower {.volatile.}: cint
 var pendingTerm {.volatile.}: cint
 var pendingInterrupt {.volatile.}: cint
+var pendingHalt {.volatile.}: cint    # SIGUSR1, busybox `halt`
+var pendingPoweroff {.volatile.}: cint # SIGUSR2, busybox `poweroff`
 var pendingCommand {.volatile.}: cint  # 0 none, else ord(trigger) + 1
 var triggerPipe: array[2, cint] = [-1.cint, -1.cint]
 
@@ -266,6 +269,8 @@ proc shutdownSignalHandler(signalNumber: cint) {.noconv.} =
   let saved = errno
   if signalNumber == SIGTERM: pendingTerm = 1
   elif signalNumber == SIGINT: pendingInterrupt = 1
+  elif signalNumber == SIGUSR1: pendingHalt = 1
+  elif signalNumber == SIGUSR2: pendingPoweroff = 1
   when declared(SIGPWR):
     if signalNumber == SIGPWR: pendingPower = 1
   wakeTriggerPipe()
@@ -293,12 +298,14 @@ proc installHandler(signalNumber: cint) =
 proc installShutdownTriggers*(mode: ShutdownMode): cint =
   ## Install exactly the specified signal triggers and return the descriptor
   ## the event loop must poll for readability. System mode: SIGTERM, SIGINT
-  ## (Ctrl-Alt-Del once `disableCtrlAltDel` ran) and SIGPWR. User mode:
-  ## SIGTERM only (§20.9).
+  ## (Ctrl-Alt-Del once `disableCtrlAltDel` ran), SIGPWR, and SIGUSR1/SIGUSR2
+  ## (busybox init's halt and poweroff). User mode: SIGTERM only (§20.9).
   ensureTriggerPipe()
   installHandler(SIGTERM)
   if mode == smSystem:
     installHandler(SIGINT)
+    installHandler(SIGUSR1)
+    installHandler(SIGUSR2)
     when declared(SIGPWR):
       installHandler(SIGPWR)
   triggerPipe[0]
@@ -354,6 +361,14 @@ proc takeShutdownTrigger*(mode: ShutdownMode; trigger: var ShutdownTrigger): boo
     if pendingPower != 0:
       pendingPower = 0
       trigger = stSigPower
+      return true
+    if pendingHalt != 0:
+      pendingHalt = 0
+      trigger = stSigHalt
+      return true
+    if pendingPoweroff != 0:
+      pendingPoweroff = 0
+      trigger = stSigPoweroff
       return true
 
 proc takeShutdownSignal*(mode: ShutdownMode; trigger: var ShutdownTrigger): bool =

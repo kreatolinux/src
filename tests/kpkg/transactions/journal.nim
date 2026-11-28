@@ -51,9 +51,13 @@ suite "append-only transaction journal":
       let loaded = getActiveTransactions().filterIt(it.id == tx.id)[0]
       check loaded.operations.len == 20000
       tx.rollback()
+      # The journal lives outside the test root, in the shared journal dir.
+      if fileExists(tx.journalPath):
+        removeFile(tx.journalPath)
+      removeDir(kpkgBackupDir / tx.id)
       removeDir(root)
 
-  test "commit retains append-only journal for history":
+  test "commit without a history record retires the crash journal":
     if not isAdmin():
       skip()
     else:
@@ -62,10 +66,12 @@ suite "append-only transaction journal":
       let tx = newTransaction("journal-commit-test-" & $getpid(), root)
       tx.recordFileCreated(root & "/new-file")
       writeFile(root & "/new-file", "new")
+      check tx.historyPath.len == 0
       tx.commit()
-      check fileExists(tx.journalPath)
-      check loadTransaction(tx.journalPath).state == tsCommitted
-      removeFile(tx.journalPath)
+      # Nothing references the operations, so no journal is kept.
+      check not fileExists(tx.journalPath)
+      expect IOError: discard loadTransaction(tx.journalPath)
+      if fileExists(tx.journalPath): removeFile(tx.journalPath)
       removeDir(kpkgBackupDir / tx.id)
       if dirExists(root):
         removeDir(root)
@@ -96,6 +102,9 @@ suite "append-only transaction journal":
       check st.st_uid == Uid(123)
       check st.st_gid == Gid(456)
       tx.commit() # Close the original journal handle and clean its record.
+      if fileExists(tx.journalPath):
+        removeFile(tx.journalPath)
+      removeDir(kpkgBackupDir / tx.id)
       removeDir(root)
 
   test "rollback restores removed nested directory without file backups":
@@ -115,3 +124,39 @@ suite "append-only transaction journal":
       check dirExists(empty)
       removeFile(tx.journalPath)
       removeDir(root)
+
+
+suite "journal tail boundary":
+  test "tail summary ignores a leading fragment and a trailing partial record":
+    createDir(kpkgJournalDir)
+    let path = kpkgJournalDir / "tail-boundary-" & $getpid() & ".journal"
+    let header = %* {"record": "header", "version": 2, "id": "tail-boundary",
+      "package": "test", "root": "/", "historyPath": "", "timestamp": 0.0}
+    let first = "not-a-record-" & "x".repeat(6000)
+    let committed = %* {"record": "state", "state": $tsCommitted,
+      "timestamp": 1.0}
+    writeFile(path, $header & "\n" & first & "\n" & $committed & "\n" &
+        "{\"record\":\"state\",\"state\":\"tsRolledBack\"")
+    check journalSummary(path).state == tsCommitted
+    removeFile(path)
+
+
+suite "journal tail at record boundary":
+  test "settled state is found when the tail window starts on a newline":
+    createDir(kpkgJournalDir)
+    let id = "tail-boundary-" & $getpid()
+    let root = "/tmp/kpkg-tail-boundary-root"
+    let header = %* {"record": "header", "version": "2", "id": id,
+      "packageName": "fixture", "state": $tsActive, "root": root,
+      "historyPath": "", "timestamp": 0.0}
+    var op = %* {"record": "operation", "kind": $opFileCreated,
+      "path": "", "backupPath": "", "mode": 0, "uid": 0, "gid": 0,
+      "timestamp": 0.0}
+    let padding = 4096 - len($header) - len($op) - 4
+    op["path"] = %"x".repeat(max(0, padding))
+    let final = %* {"record": "state", "state": $tsCommitted,
+      "timestamp": 1.0}
+    let journal = kpkgJournalDir / (id & ".journal")
+    writeFile(journal, $header & "\n" & $op & "\n" & $final & "\n")
+    check journalSummary(journal).state == tsCommitted
+    removeFile(journal)

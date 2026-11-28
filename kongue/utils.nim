@@ -38,6 +38,71 @@ proc error*(msg: string) =
   else:
     logStderr("[error] " & msg)
 
+# Literal dollars are carried as out-of-band marker bytes until resolution
+# finishes. ``escapedDollar`` comes from a written ``\$``; ``protectedDollar``
+# marks the SECOND ``$`` of an original ``$$`` pair, so a later pass cannot
+# mistake the following identifier for a variable or object reference. Both
+# bytes are rejected in authored source (see ``rejectMarkerBytes``), so a
+# marker in script text can only have been produced by the lexer/resolver.
+const
+  escapedDollar* = '\x01'
+  protectedDollar* = '\x02'
+
+proc rejectMarkerBytes*(text: string, source = "input") =
+  ## Reject authored marker bytes before lexing; accepting them would let a
+  ## script forge an escaped dollar and bypass interpolation.
+  if escapedDollar in text:
+    raise newException(ValueError, source & " contains reserved byte 0x01")
+  if protectedDollar in text:
+    raise newException(ValueError, source & " contains reserved byte 0x02")
+
+proc markProtectedDollars*(text: string): string =
+  ## Replace each original ``$$`` pair with ``$`` + protectedDollar. The first
+  ## dollar remains real shell syntax; the second is hidden from all variable
+  ## passes and restored afterwards.
+  result = ""
+  var i = 0
+  while i < text.len:
+    if text[i] == '$' and i + 1 < text.len and text[i + 1] == '$' and
+        (i == 0 or text[i - 1] notin {escapedDollar, protectedDollar}):
+      result.add('$')
+      result.add(protectedDollar)
+      i += 2
+    else:
+      result.add(text[i])
+      inc i
+
+proc restoreEscapedDollars*(value: string): string =
+  ## Turn both marker bytes back into literal ``$``.
+  ##
+  ## ``resolveVariables`` already restores them, but a value read out of the
+  ## variable table and used WITHOUT going through it -- a header value handed
+  ## to an embedder, a recipe's package metadata -- would otherwise keep a
+  ## marker byte.
+  if escapedDollar in value or protectedDollar in value:
+    return value.replace($escapedDollar, "$").replace($protectedDollar, "$")
+  value
+
+proc escapeMarkersForShell*(text: string): string =
+  ## Convert markers to shell text only at the exec boundary. A ``\$`` from
+  ## the script must reach the shell as an escaped dollar; an original ``$$``
+  ## is the shell's own process-id expansion and stays unescaped. Inside POSIX
+  ## single quotes a backslash is literal, so a marked dollar becomes plain
+  ## ``$`` there instead of ``\$``.
+  result = ""
+  var singleQuoted = false
+  for c in text:
+    case c
+    of '\'':
+      singleQuoted = not singleQuoted
+      result.add(c)
+    of escapedDollar:
+      result.add(if singleQuoted: "$" else: "\\$")
+    of protectedDollar:
+      result.add('$')
+    else:
+      result.add(c)
+
 # Safety limits for parsing/execution
 const
   maxIterations* = 10000
@@ -75,6 +140,64 @@ proc stripQuotes*(s: string): string =
       ^1] == '\'')):
     return s[1..^2]
   return s
+
+proc copyBraceExpr(s: string, i: var int, dest: var string) =
+  ## Copy a ``${...}`` region starting at ``s[i] == '$'`` verbatim into
+  ## ``dest``, advancing ``i`` past the matching ``}``. The brace counting must
+  ## mirror ``escapeStringForOutput`` in parser.nim, its exact inverse.
+  var depth = 0
+  while i < s.len:
+    let c = s[i]
+    dest.add(c)
+    inc i
+    if c == '{':
+      inc depth
+    elif c == '}':
+      dec depth
+      if depth == 0:
+        break
+
+proc decodeStringExpr*(expr: string): tuple[text: string, quoted: bool] =
+  ## Turn a parsed expression back into the literal text it denotes.
+  ##
+  ## The parser keeps statement arguments (write/append content, print, ...) as
+  ## expression source: each string literal is re-wrapped in double quotes and
+  ## re-escaped, except inside ``${...}`` which stays verbatim. This undoes
+  ## exactly that. Variables are NOT resolved here; callers resolve afterwards so
+  ## interpolated values are never escape-processed.
+  var i = 0
+  while i < expr.len:
+    let c = expr[i]
+    if c == '$' and i + 1 < expr.len and expr[i + 1] == '{':
+      copyBraceExpr(expr, i, result.text)
+    elif c == '"' and (i == 0 or expr[i - 1] in {' ', '\t', '"', '}'}):
+      # A string literal emitted by the parser (e"..." regex literals are
+      # preceded by `e` and are left alone).
+      result.quoted = true
+      inc i
+      while i < expr.len and expr[i] != '"':
+        let d = expr[i]
+        if d == '\\' and i + 1 < expr.len:
+          case expr[i + 1]
+          of 'n': result.text.add('\n')
+          of 't': result.text.add('\t')
+          of 'r': result.text.add('\r')
+          of '\\': result.text.add('\\')
+          of '"': result.text.add('"')
+          else:
+            # Not produced by the parser; keep it as written.
+            result.text.add(d)
+            result.text.add(expr[i + 1])
+          i += 2
+        elif d == '$' and i + 1 < expr.len and expr[i + 1] == '{':
+          copyBraceExpr(expr, i, result.text)
+        else:
+          result.text.add(d)
+          inc i
+      inc i # closing quote
+    else:
+      result.text.add(c)
+      inc i
 
 proc findMatchingBrace*(text: string, start: int): int =
   ## Find the position of the closing brace matching the opening brace at start
@@ -131,9 +254,12 @@ proc isSimpleVarName*(expr: string): bool =
   return true
 
 proc replaceSimpleVars*(text: string, getVar: proc(
-    name: string): string): string =
+    name: string): string, keepVar: proc(name: string): bool = nil): string =
   ## Replace simple $varname references using regex
   ## Does NOT handle ${...} expressions
+  ##
+  ## ``keepVar``, when given, reports names to leave untouched (shell mode: a
+  ## name the script does not define belongs to the shell that runs the command).
   result = text
   var matches: RegexMatch2
   var offset = 0
@@ -147,6 +273,16 @@ proc replaceSimpleVars*(text: string, getVar: proc(
 
       # Make sure this isn't part of ${...}
       if matchStart > 0 and result[matchStart - 1] == '{':
+        offset = matchEnd + 1
+        continue
+
+      # ...or of ``$$``, the shell's own process id: the second ``$`` starts a
+      # match, and substituting there would turn ``$$version`` into ``$1.2.3``.
+      if matchStart > 0 and result[matchStart - 1] == '$':
+        offset = matchEnd + 1
+        continue
+
+      if keepVar != nil and keepVar(varName):
         offset = matchEnd + 1
         continue
 

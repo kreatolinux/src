@@ -56,6 +56,10 @@ proc runPostInstall*(package: string, rootPath = kpkgMergedPath,
   # needed). This is how noSandbox builds run postinstalls on a chroot root.
   ctx.passthrough = passthrough
   ctx.asRoot = true # Postinstall scripts need root to modify system directories in sandbox
+  # A hook written for the system it runs on addresses $ROOT/usr/...; inside
+  # the sandbox that root is "/". configureHookRoot switches to a bwrap rooted
+  # at rootPath (when it has a shell) and sets ROOT=/DESTDIR=/.
+  configureHookRoot(ctx, rootPath)
 
   debug "runPostInstall: checking for postinstall function"
   var postinstallFunc = ""

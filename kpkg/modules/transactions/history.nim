@@ -60,8 +60,7 @@ proc cancelHistory*(session: HistorySession) =
     if not pending.hasKey("members") or pending["members"].kind != JArray or pending["members"].len > 0:
       raise newException(IOError, "cannot cancel history with reserved members; run kpkg history recover: " & session.path)
     for journal in walkFiles(kpkgJournalDir / "*.journal"):
-      let tx = loadTransaction(journal)
-      if tx.historyPath == session.path:
+      if journalSummary(journal).historyPath == session.path:
         raise newException(IOError, "cannot cancel mutated history; run kpkg history recover: " & session.path)
     removeDir(session.path)
     syncPath(parentDir(session.path))
@@ -174,9 +173,20 @@ proc finishHistory*(session: HistorySession, transactions: seq[Transaction],
   # Commit journals before publishing the history entry. A crash before this
   # boundary leaves the pending session recoverable, including mixed states.
   for tx in transactions: tx.commit()
+  # The operation log becomes part of the history record here; the crash
+  # journals are only recovery evidence and are deleted once the entry is
+  # durable. An archiving failure keeps the journal instead of losing evidence.
+  var archived: seq[Transaction]
+  for tx in transactions:
+    try:
+      writeHistoryArchive(session.path, tx)
+      archived.add(tx)
+    except CatchableError:
+      discard
   if fileExists(session.path / "after.sqlite"): syncPath(session.path / "after.sqlite")
   data["members"] = pendingData["members"]
   writeAtomic(session.path / "entry.json", data)
+  for tx in archived: tx.retireCommittedJournal()
   for member in pendingData["members"]:
     if member["kind"].getStr() == "batch":
       let marker = kpkgJournalDir / ("batch-" & member["id"].getStr() & ".batch")
@@ -235,7 +245,7 @@ proc restoreEntries(id, root: string, inclusive: bool) =
     if data["hadDatabase"].getBool():
       validateDatabaseSnapshot(entries[i].path / "before.sqlite")
     for member in data["ids"]:
-      let tx = loadTransaction(kpkgJournalDir / (member.getStr() & ".journal"))
+      let tx = loadHistoryMember(entries[i].path, member.getStr())
       if tx.state != tsCommitted:
         raise newException(IOError, "history transaction is incomplete or recovered: " & tx.id)
       if canonicalRoot(tx.root) != canonicalRoot(root):
@@ -262,7 +272,7 @@ proc restoreEntries(id, root: string, inclusive: bool) =
   for i in selected:
     let data = parseJson(readFile(entries[i].path / "entry.json"))
     for member in data["ids"]:
-      let tx = loadTransaction(kpkgJournalDir / (member.getStr() & ".journal"))
+      let tx = loadHistoryMember(entries[i].path, member.getStr())
       for op in tx.operations:
         if op.kind == opDirCreated and not tx.restoresDirectory(op.path) and
             dirExists(op.path) and not symlinkExists(op.path):
@@ -281,7 +291,7 @@ proc restoreEntries(id, root: string, inclusive: bool) =
     let data = parseJson(readFile(entries[i].path / "entry.json"))
     var txs: seq[Transaction]
     for member in data["ids"]:
-      txs.add(loadTransaction(kpkgJournalDir / (member.getStr() & ".journal")))
+      txs.add(loadHistoryMember(entries[i].path, member.getStr()))
     for j in countdown(txs.high, 0):
       let tx = txs[j]
       for k in countdown(tx.operations.high, 0):
@@ -307,16 +317,23 @@ proc restoreEntries(id, root: string, inclusive: bool) =
     var data = parseJson(readFile(entries[i].path / "entry.json"))
     for member in data["ids"]:
       let journal = kpkgJournalDir / (member.getStr() & ".journal")
-      let original = readFile(journal)
+      let archive = historyArchivePath(entries[i].path, member.getStr())
       var contents: string
-      let first = parseJson(original.splitLines()[0])
-      if first.hasKey("operations"):
-        first["state"] = %($tsRolledBack)
-        contents = $first
-      else:
-        contents = original & "\n" & $(%* {"record": "state", "state": $tsRolledBack,
-            "timestamp": epochTime()}) & "\n"
-      steps.add(%* {"type": "write", "path": journal, "contents": contents})
+      if fileExists(journal):
+        let original = readFile(journal)
+        let first = parseJson(original.splitLines()[0])
+        if first.hasKey("operations"):
+          first["state"] = %($tsRolledBack)
+          contents = $first
+        else:
+          contents = original & "\n" & $(%* {"record": "state", "state": $tsRolledBack,
+              "timestamp": epochTime()}) & "\n"
+        steps.add(%* {"type": "write", "path": journal, "contents": contents})
+      elif fileExists(archive):
+        # The history archive carries the operations; record the undo there.
+        var evidence = parseJson(readFile(archive))
+        evidence["state"] = %($tsRolledBack)
+        steps.add(%* {"type": "write", "path": archive, "contents": $evidence})
     data["state"] = %"undone"
     steps.add(%* {"type": "write", "path": entries[i].path / "entry.json", "contents": $data})
   let marker = kpkgJournalDir / (entries[selected[0]].id & ".restore")
@@ -333,12 +350,15 @@ proc undoHistory*(id: string, root = "/") =
   ## Revert the named batch and every newer entry, latest first.
   restoreEntries(id, root, true)
 
-proc cleanHistory*(root = "/", olderThan = 30): int =
-  ## Delete only an oldest contiguous prefix, never a hole in the history chain.
+proc pruneHistory*(root = "/", keep = -1, olderThan = -1,
+                   dryRun = false): seq[HistoryEntry] =
+  ## Delete an oldest contiguous prefix of history records, keeping the newest
+  ## `keep` entries and everything newer than `olderThan` days. Records are
+  ## never removed out of order, so the retained chain stays undoable.
+  if keep < 0 and olderThan < 0:
+    raise newException(ValueError, "prune requires --keep or --older-than")
   if hasHistoryRestore():
     raise newException(IOError, "history restore requires recovery before cleanup")
-  if olderThan < 0:
-    raise newException(ValueError, "older-than must be nonnegative")
   let base = historyDir(root)
   if not dirExists(base): return
   for kind, path in walkDir(base):
@@ -347,13 +367,14 @@ proc cleanHistory*(root = "/", olderThan = 30): int =
   for tx in getActiveTransactions():
     if canonicalRoot(tx.root) == canonicalRoot(root):
       raise newException(IOError, "active transaction requires recovery first")
-  let cutoff = epochTime() - float(olderThan) * 86400.0
+  let entries = listHistory(root)
+  let cutoff = if olderThan >= 0: epochTime() - float(olderThan) * 86400.0 else: 0.0
   var selected: seq[HistoryEntry]
-  for entry in listHistory(root):
-    if entry.timestamp >= cutoff: break
-    if entry.state notin ["committed", "undone"]:
-      raise newException(IOError, "cannot clean incomplete history: " & entry.id)
-    selected.add(entry)
+  for i in 0 ..< max(0, entries.len - max(0, keep)):
+    if olderThan >= 0 and entries[i].timestamp >= cutoff: break
+    if entries[i].state notin ["committed", "undone"]:
+      raise newException(IOError, "cannot clean incomplete history: " & entries[i].id)
+    selected.add(entries[i])
   # Validate all identifiers and journals before deleting anything.
   var ids: seq[string]
   for entry in selected:
@@ -368,17 +389,31 @@ proc cleanHistory*(root = "/", olderThan = 30): int =
         if tx.state == tsActive or canonicalRoot(tx.root) != canonicalRoot(root):
           raise newException(IOError, "cannot clean active or mismatched journal: " & id)
       ids.add(id)
+  if dryRun: return selected
   # Remove oldest metadata first: an interrupted cleanup cannot leave a hole
   # between retained entries. Leftover backups are harmless and reclaimable.
   for entry in selected:
     removeDir(entry.path)
-    inc result
+    # Publish each removal before the next one: an interrupted prune must
+    # never leave a hole in the retained undo chain.
+    if dirExists(base): syncPath(base)
   for id in ids:
     let backup = kpkgBackupDir / id
-    if dirExists(backup): removeDir(backup)
+    if dirExists(backup):
+      removeDir(backup)
+      if dirExists(parentDir(backup)): syncPath(parentDir(backup))
     for suffix in [".journal", ".journal.reason"]:
       let path = kpkgJournalDir / (id & suffix)
-      if fileExists(path): removeFile(path)
+      if fileExists(path):
+        removeFile(path)
+        if dirExists(parentDir(path)): syncPath(parentDir(path))
+  if dirExists(base): syncPath(base)
+  if dirExists(kpkgJournalDir): syncPath(kpkgJournalDir)
+  return selected
+
+proc cleanHistory*(root = "/", olderThan = 30): int =
+  ## Delete only an oldest contiguous prefix, never a hole in the history chain.
+  pruneHistory(root, olderThan = olderThan).len
 
 proc pendingPaths(root: string): seq[string] =
   let base = historyDir(root)
@@ -411,7 +446,9 @@ proc inspectPendingHistory*(root = "/"): seq[string] =
             result.add("  Member: " & kind & " " & id)
             if id.len > 0 and '/' notin id and '\\' notin id:
               let evidence = kpkgJournalDir / (if kind == "batch": "batch-" & id & ".batch" else: id & ".journal")
-              if not fileExists(evidence): result.add("  Missing member evidence: " & evidence)
+              if not fileExists(evidence) and
+                  (kind == "batch" or not fileExists(historyArchivePath(path, id))):
+                result.add("  Missing member evidence: " & evidence)
         if data.getOrDefault("hadDatabase").getBool() and not fileExists(path / "before.sqlite"):
           result.add("  Missing database snapshot: " & path / "before.sqlite")
         if data.getOrDefault("cacheExists").getBool() and
@@ -427,6 +464,18 @@ proc recoverPendingHistory*(root = "/"): int =
     raise newException(IOError, "history recovery requires the package mutation lock")
   recoverHistoryRestores()
   let canonical = canonicalRoot(root)
+  # Platform prefixes such as macOS /var -> /private/var are not part of the
+  # recovery root. Stop ancestor checks at the configured trust boundaries.
+  let recoveryBoundaries = @[canonical, normalizedPath(kpkgJournalDir),
+      normalizedPath(kpkgBackupDir)]
+  proc checkRecoveryAncestors(target: string) =
+    var ancestor = parentDir(target)
+    while ancestor.len > 0 and ancestor notin recoveryBoundaries:
+      if symlinkExists(ancestor):
+        raise newException(IOError, "symlink ancestor blocks safe recovery: " & ancestor)
+      let parent = parentDir(ancestor)
+      if parent == ancestor: break
+      ancestor = parent
   let pending = pendingPaths(canonical)
   if pending.len > 1:
     raise newException(IOError, "multiple pending history sessions; ordering is unproven; manual recovery required")
@@ -452,10 +501,9 @@ proc recoverPendingHistory*(root = "/"): int =
       of "journal":
         if id in memberIds: raise newException(IOError, "duplicate history journal member")
         memberIds.add(id)
-        let journal = kpkgJournalDir / (id & ".journal")
-        let tx = loadTransaction(journal)
+        let tx = loadHistoryMember(path, id)
         if tx.historyPath != path or canonicalRoot(tx.root) != canonical:
-          raise newException(IOError, "history member linkage mismatch: " & journal)
+          raise newException(IOError, "history member linkage mismatch: " & id)
       of "batch":
         if id in batchIds: raise newException(IOError, "duplicate history batch member")
         batchIds.add(id)
@@ -471,14 +519,21 @@ proc recoverPendingHistory*(root = "/"): int =
           raise newException(IOError, "history batch linkage mismatch: " & marker)
       else: raise newException(IOError, "unsupported history member kind")
     var txs: seq[Transaction]
+    # Linked and active journals are fully parsed; settled ones are skipped from
+    # their header so committed journals cannot slow recovery down.
     for journal in walkFiles(kpkgJournalDir / "*.journal"):
-      let tx = loadTransaction(journal)
-      if tx.historyPath != path:
-        if canonicalRoot(tx.root) == canonical and tx.state == tsActive:
-          raise newException(IOError, "unlinked active journal; ownership unproven; manual recovery required: " & journal)
-        continue
-      if canonicalRoot(tx.root) != canonical or tx.id notin memberIds:
-        raise newException(IOError, "linked transaction root or inventory mismatch: " & journal)
+      let summary = journalSummary(journal)
+      if summary.historyPath != path and summary.state != tsActive: continue
+      let tx = loadTransaction(journal) # Identity and schema checks.
+      if tx.historyPath == path:
+        if tx.id notin memberIds or canonicalRoot(tx.root) != canonical:
+          raise newException(IOError, "linked transaction root or inventory mismatch: " & journal)
+      elif canonicalRoot(tx.root) == canonical and tx.state == tsActive:
+        raise newException(IOError, "unlinked active journal; ownership unproven; manual recovery required: " & journal)
+    for id in memberIds:
+      let tx = loadHistoryMember(path, id)
+      if canonicalRoot(tx.root) != canonical:
+        raise newException(IOError, "linked transaction root or inventory mismatch: " & id)
       txs.add(tx)
     for marker in walkFiles(kpkgJournalDir / "batch-*.batch"):
       let batch = parseJson(readFile(marker))
@@ -515,13 +570,7 @@ proc recoverPendingHistory*(root = "/"): int =
           if owners.hasKey(target) and owners[target] != tx.id:
             raise newException(IOError, "parallel batch modified shared paths; ordering is unproven; manual recovery required: " & target)
           owners[target] = tx.id
-          var ancestor = parentDir(target)
-          while ancestor.len > 0:
-            if symlinkExists(ancestor):
-              raise newException(IOError, "symlink ancestor blocks safe recovery: " & ancestor)
-            let parent = parentDir(ancestor)
-            if parent == ancestor: break
-            ancestor = parent
+          checkRecoveryAncestors(target)
           if op.kind in {opFileCreated, opFileReplaced, opFileDeleted, opSymlinkCreated} and
               dirExists(target) and not symlinkExists(target):
             raise newException(IOError, "file path replaced by directory: " & target)
@@ -552,13 +601,7 @@ proc recoverPendingHistory*(root = "/"): int =
       let cache = canonical / "etc/ld.so.cache"
       let cacheBackup = path / "ld.so.cache"
       for target in [cache, canonical / kpkgDbPath]:
-        var ancestor = parentDir(target)
-        while ancestor.len > 0:
-          if symlinkExists(ancestor):
-            raise newException(IOError, "symlink ancestor blocks safe recovery: " & ancestor)
-          let parent = parentDir(ancestor)
-          if parent == ancestor: break
-          ancestor = parent
+        checkRecoveryAncestors(target)
       if data["cacheExists"].getBool():
         var st: Stat
         if lstat(cacheBackup.cstring, st) != 0 or
@@ -576,9 +619,13 @@ proc recoverPendingHistory*(root = "/"): int =
       steps.add(%* {"type": "database", "source": source, "path": db,
         "stagingPath": newRestoreStaging(db)})
       for tx in txs:
+        if not fileExists(tx.journalPath): continue
         let contents = readFile(tx.journalPath) & "\n" &
           $(%* {"record": "state", "state": $tsRolledBack, "timestamp": epochTime()}) & "\n"
         steps.add(%* {"type": "write", "path": tx.journalPath, "contents": contents})
+      # The rolled-back session keeps no operation archives.
+      for id in memberIds:
+        steps.add(%* {"type": "remove", "path": historyArchivePath(path, id)})
       steps.add(%* {"type": "write", "path": path / "recovered.json",
         "contents": $(%* {"version": 2, "root": canonical, "state": "recovered", "timestamp": epochTime()})})
     # Retire only batch markers carrying the same exact durable identity.

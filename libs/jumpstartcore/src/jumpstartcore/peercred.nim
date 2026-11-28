@@ -43,12 +43,12 @@ static long long js_boottime_ticks(void) {
   return (long long)ts.tv_sec * hz + (long long)ts.tv_nsec / (1000000000LL / hz);
 }
 """.}
-  proc cPeerCred(fd: cint; uid, gid: ptr int64; pid: ptr cint): cint
+  proc cPeerCred(fd: cint; uid, gid: ptr clonglong; pid: ptr cint): cint
     {.importc: "js_peercred", nodecl.}
   proc cPeerPidfd(fd: cint): cint {.importc: "js_peerpidfd", nodecl.}
   proc cPidfdOpen(pid: cint): cint {.importc: "js_pidfd_open", nodecl.}
   proc cPidfdSendSignal(fd, sig: cint): cint {.importc: "js_pidfd_send_signal", nodecl.}
-  proc cBoottimeTicks(): int64 {.importc: "js_boottime_ticks", nodecl.}
+  proc cBoottimeTicks(): clonglong {.importc: "js_boottime_ticks", nodecl.}
 elif defined(macosx):
   {.emit: """
 #include <sys/types.h>
@@ -65,17 +65,19 @@ static int js_peercred(int fd, long long *uid, long long *gid, int *pid) {
   *uid = u; *gid = g; *pid = p; return 0;
 }
 """.}
-  proc cPeerCred(fd: cint; uid, gid: ptr int64; pid: ptr cint): cint
+  proc cPeerCred(fd: cint; uid, gid: ptr clonglong; pid: ptr cint): cint
     {.importc: "js_peercred", nodecl.}
 
 proc peerCredentials*(fd: cint): PeerCredentialsInfo =
   ## SO_PEERCRED on Linux, getpeereid/LOCAL_PEERPID on macOS.
   when defined(linux) or defined(macosx):
-    var uid, gid: int64
+    # The C helper takes `long long *`: use the matching C type, not int64
+    # (NI64 is `long` on LP64 Linux, and GCC 14+ rejects the pointer mismatch).
+    var uid, gid: clonglong
     var pid: cint
     if cPeerCred(fd, addr uid, addr gid, addr pid) != 0:
       raiseOSError(osLastError(), "peer credentials")
-    PeerCredentialsInfo(uid: uid, gid: gid, pid: int(pid))
+    PeerCredentialsInfo(uid: int64(uid), gid: int64(gid), pid: int(pid))
   else:
     raise newException(OSError, "peer credentials are unsupported on this platform")
 
@@ -174,7 +176,7 @@ proc bootTimeTicks*(): int64 =
   ## Current CLOCK_BOOTTIME in clock ticks: the unit of /proc/PID/stat field
   ## 22, so a connection's acceptance time can be compared with a peer's start.
   when defined(linux):
-    result = cBoottimeTicks()
+    result = int64(cBoottimeTicks())
     if result < 0: raiseOSError(osLastError(), "CLOCK_BOOTTIME")
   else:
     raise newException(OSError, "boot-time clock ticks require Linux")

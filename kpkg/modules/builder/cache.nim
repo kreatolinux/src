@@ -7,28 +7,83 @@
 ]#
 
 import os
+import posix
 import strutils
 import std/httpclient
+import std/sysrand
 import ./types
 import ../runparser
+import ../libarchive
 import ../commonPaths
 import ../config
 import ../checksums
 import ../downloader
 import ../../../common/logging
 
+proc archiveUsable*(path: string): bool =
+  ## Whether a package archive can be read in full and carries a file manifest.
+  ##
+  ## Every entry is read, so a truncated or corrupt archive fails, but only
+  ## pkgsums.ini is written: probing a large provider must not copy its payload.
+  if path.len == 0 or not fileExists(path):
+    return false
+  # A per-thread counter collides between threads of one process and a PID
+  # alone collides after a PID wrap or across containers sharing a temp dir.
+  # Use a random token and let mkdir fail closed on collision.
+  var token: array[16, byte]
+  if not urandom(token):
+    return false
+  var probe: string
+  for value in token: probe.add(toHex(value, 2))
+  probe = kpkgTempDir2 & "/archive-probe-" & $getpid() & "-" & probe
+  createDir(kpkgTempDir2)
+  # createDir() is a no-op when the path already exists; require a fresh
+  # mkdir so two threads or processes can never share a probe directory.
+  if posix.mkdir(probe.cstring, Mode(0o700)) != 0:
+    return false
+  defer: removeDir(probe)
+  try:
+    let entries = extract(path, probe, getFiles = @["pkgsums.ini"])
+    return entries.len > 0 and fileExists(probe / "pkgsums.ini")
+  except CatchableError:
+    debug "archive probe failed for '" & path & "': " & getCurrentExceptionMsg()
+    return false
+
+proc cacheComponent(value: string): string =
+  ## Cache keys become path components: separators and traversal spellings
+  ## must never escape the per-kind archive directory.
+  result = value.replace("\\", "_").replace("/", "_").replace("..", "__")
+  if result.len == 0 or result == "." or result == "..":
+    result = "invalid"
+
+proc archivePathFor*(actualPackage, versionString, kTarget: string,
+                       isBootstrap = false): string =
+  ## Archive cache path for one exact version-release of a package.
+  let kind = if isBootstrap: "bootstrap" else: "system"
+  kpkgArchivesDir & "/" & kind & "/" & cacheComponent(kTarget) & "/" &
+      cacheComponent(actualPackage) & "-" & cacheComponent(versionString) & ".kpkg"
+
 proc cacheArchivePath*(actualPackage: string, pkg: runFile,
                        kTarget: string, isBootstrap = false): string =
   ## Return the private archive path for this build kind. Bootstrap packages
   ## are cycle-breaking seeds and must never satisfy a normal cache lookup.
-  let kind = if isBootstrap: "bootstrap" else: "system"
-  kpkgArchivesDir & "/" & kind & "/" & kTarget & "/" &
-      actualPackage & "-" & pkg.versionString & ".kpkg"
+  archivePathFor(actualPackage, pkg.versionString, kTarget, isBootstrap)
 
 proc checkCacheExists*(actualPackage: string, pkg: runFile,
                        kTarget: string, isBootstrap = false): bool =
-  ## Checks if a cached tarball exists for the requested build kind.
-  fileExists(cacheArchivePath(actualPackage, pkg, kTarget, isBootstrap))
+  ## A cached archive must be readable in full before it can satisfy a build.
+  ## Corrupt or truncated files are evicted so later runs do not reuse them.
+  let path = cacheArchivePath(actualPackage, pkg, kTarget, isBootstrap)
+  if not fileExists(path):
+    return false
+  if archiveUsable(path):
+    return true
+  warn "discarding unusable cached archive " & path
+  try:
+    removeFile(path)
+  except CatchableError as e:
+    debug "cannot evict unusable cache archive " & path & ": " & e.msg
+  false
 
 proc shouldInstallFromCache*(cache: CacheConfig, pkg: runFile): bool =
   ## Determines if the package should be installed from cache.
@@ -70,7 +125,8 @@ proc binaryExists(url: string): bool =
     return false
 
 
-proc seedBinaryArchive*(pkg: runFile, kTarget: string): bool =
+proc seedBinaryArchive*(pkg: runFile, kTarget: string,
+        targetArch = ""): bool =
   ## Populate the local archive cache for `pkg` from a binary repository.
   ##
   ## `build` normally only consults the local archive cache, so every
@@ -86,12 +142,14 @@ proc seedBinaryArchive*(pkg: runFile, kTarget: string): bool =
     return false
 
   let tarball = pkg.pkg & "-" & pkg.versionString & ".kpkg"
-  let dest = kpkgArchivesDir & "/system/" & kTarget & "/" & tarball
+  # The remote URL keeps the recipe's exact spelling, but the local path must
+  # use the same sanitized components as every other cache lookup.
+  let dest = archivePathFor(pkg.pkg, pkg.versionString, kTarget)
 
   if fileExists(dest):
     return true
 
-  discard existsOrCreateDir(kpkgArchivesDir & "/system/" & kTarget)
+  discard existsOrCreateDir(parentDir(dest))
 
   for binrepo in binrepos:
     if isEmptyOrWhitespace(binrepo):
@@ -116,6 +174,15 @@ proc seedBinaryArchive*(pkg: runFile, kTarget: string): bool =
     if fileExists(dest):
       # Binaries are checksummed against the first source entry when the
       # recipe provides one; otherwise the mirror is trusted as install does.
+      #
+      # `pkg` is parsed for this build's target architecture, so entry 0 is
+      # always a source this build uses, never another arch's.
+      #
+      # The b2sum is only a sanity check on the mirror: a recipe whose first
+      # source is a local patch (no b2sum) or uses another checksum family has
+      # no value here, and the mirror is trusted exactly as `kpkg install`
+      # trusts it. Do not borrow another family's digest: it is a different
+      # file's digest.
       let expected = if pkg.sources.len > 0: pkg.sources[0].b2sum else: ""
       if expected != "":
         let actual = getSum(dest, "b2")

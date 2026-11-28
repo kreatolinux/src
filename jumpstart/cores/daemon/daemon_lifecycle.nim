@@ -474,6 +474,9 @@ proc checkStartupTail*(d: Daemon) =
     return
   d.startupDone = true
   d.log(clInfo, "", "startup complete")
+  if not d.config.onStartupComplete.isNil:
+    try: d.config.onStartupComplete()
+    except CatchableError as e: d.log(clWarn, "", "readiness notification failed: " & e.msg)
   if not d.filesystemsReady:
     d.markFilesystemsReady("")
   if d.config.mode == cmSystem and d.sessionsEnabled and not d.lingerStarted:

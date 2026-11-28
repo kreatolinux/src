@@ -1,0 +1,43 @@
+# TTY live image profile: a live rootfs that boots standalone to a text console.
+#
+# Kernel, firmware and the module/filesystem tooling are explicit for the same
+# reason as in jumpstart-image.kg: `krep disk` needs /boot/vmlinuz-<version> and
+# /usr/lib/modules/<version>, and the ISO needs a kernel and an indexed module
+# tree in the rootfs.
+#
+# No systemd compatibility core is listed on purpose. This is the live image
+# that boots Jumpstart's native serviceHandler core, so the live units from
+# kreato-live-essentials run in their native form. Gettys, base groups and the
+# root/tty accounts come from kreato-fs-essentials, which kreato-live-essentials
+# depends on.
+#
+# bash is the shell kreato-live-essentials gives the live user and root (the
+# accounts script falls back to /bin/sh when it is missing).
+#
+# Live-medium policy is a package, not an ISO overlay: kreato-live-essentials
+# ships the live user, the published passwords, the host name, the per-boot
+# machine ID and the sshd rule.
+
+schema_version: "1"
+build_directory: "/out"
+package_mode: "binary"
+use_overlay: "true"
+
+arch: "x86_64"
+os: "linux"
+libc: "glibc"
+compiler: "no"
+coreutils: "busybox"
+init: "jumpstart"
+tls_library: "openssl"
+
+extra_packages:
+  - "kreato-live-essentials"
+  - "linux"
+  - "linux-firmware"
+  - "booster"
+  - "kmod"
+  - "e2fsprogs"
+  - "util-linux"
+  - "bash"
+  - "openssh"

@@ -3,6 +3,7 @@ import posix
 import sqlite
 import config
 import ../../common/logging
+import tables
 import strutils
 import sequtils
 import parsecfg
@@ -97,6 +98,8 @@ proc copyFileWithPermissionsAndOwnership*(source, dest: string, options = {
     copyFileWithPermissions(source, dest, options = options)
     #debug "copyFileWithPermissions successful, setting chown"
     assert posix.chown(dest, statVar.st_uid, statVar.st_gid) == 0
+    # Restore setuid/setgid/sticky, which chown cleared and Nim cannot express.
+    assert posix.chmod(dest, statVar.st_mode and Mode(0o7777)) == 0
   except Exception:
     debug "fatal, source: \""&source&"\", dest: \""&dest&"\""
     raise getCurrentException()
@@ -108,7 +111,9 @@ proc copyFileAtomicWithPermissionsAndOwnership*(source, dest: string) =
   ## The temporary name is beside the destination so rename(2) remains atomic
   ## even when the package root is on a different filesystem.
   if dirExists(dest) and not symlinkExists(dest):
-    fatal("\"" & dest & "\" is a directory, cannot overwrite with a file")
+    # Raise, not fatal: callers run inside a transaction that must roll back.
+    raise newException(IOError, "\"" & dest &
+        "\" is a directory, cannot overwrite with a file")
 
   let tmp = dest & ".kpkg-tmp-" & $getpid() & "-" &
       $int(epochTime() * 1_000_000)
@@ -122,7 +127,11 @@ proc copyFileAtomicWithPermissionsAndOwnership*(source, dest: string) =
       copyFileWithPermissions(source, tmp)
       if posix.chown(tmp.cstring, statVar.st_uid, statVar.st_gid) != 0:
         raise newException(IOError, "cannot set ownership on " & tmp)
-      setFilePermissions(tmp, getFilePermissions(source))
+      # chmod with the raw mode: Nim's FilePermission set has no setuid,
+      # setgid or sticky bits. This must come after chown, or su, passwd and
+      # unix_chkpwd lose setuid.
+      if posix.chmod(tmp.cstring, statVar.st_mode and Mode(0o7777)) != 0:
+        raise newException(IOError, "cannot set mode on " & tmp)
 
     # POSIX rename replaces an existing regular file/symlink atomically.
     moveFile(tmp, dest)
@@ -153,7 +162,8 @@ proc createDirWithPermissionsAndOwnership*(source, dest: string,
   #debug "createDir successful, setting chown and chmod"
   assert posix.chown(dest, statVar.st_uid, statVar.st_gid) == 0
   #debug "chown successful, setting permissions"
-  setFilePermissions(dest, getFilePermissions(source), followSymlinks)
+  # Raw mode keeps sticky (1777 tmp dirs) and setgid directory bits.
+  assert posix.chmod(dest, statVar.st_mode and Mode(0o7777)) == 0
 
 proc getInit*(root: string, kreatoPath = ""): string =
   ## Init system of `root`. On a foreign host this comes from the synthesized
@@ -345,6 +355,68 @@ proc parsePkgInfo*(pkg: string): tuple[name: string, repo: string,
   return (name: name, repo: repo, version: version, commit: commit,
           nameWithRepo: nameWithRepo)
 
+
+proc recipeFileExists(path: string): bool =
+  ## parseRunfile() exits the process on a recipe it cannot open, so the recipe
+  ## directory is checked before it is parsed.
+  return fileExists(path / "run") or fileExists(path / "run3")
+
+proc recipeDeclaredName*(repo, directory: string): string =
+  ## The `name:` an existing recipe directory declares, or "" if it has none.
+  ##
+  ## Recipe directories are the package identity in this repository (a
+  ## symlinked alias such as linux-headers -> linux is its own package), so the
+  ## declared name is only a diagnostic and never renames a build.
+  if repo.len == 0 or directory.len == 0:
+    return ""
+  let path = repo / directory
+  if not recipeFileExists(path):
+    return ""
+  try:
+    return parseRunfile(path).pkg
+  except CatchableError:
+    debug "could not read the recipe name of " & path
+    return ""
+
+proc aliasesOf(repo: string): Table[string, seq[string]] =
+  ## Computed per call: a shared mutable cache races with repository refreshes
+  ## in threaded builds. Recipes are a small directory walk compared with a
+  ## package build.
+  var index = initTable[string, seq[string]]()
+  for kind, path in walkDir(repo, checkDir = true):
+    if kind notin {pcDir, pcLinkToDir}:
+      continue
+    index.mgetOrPut(expandFilename(path), @[]).add(lastPathPart(path))
+  index
+
+proc recipeAliases*(repo, directory: string): seq[string] =
+  ## Repository names that resolve to the same recipe directory as `directory`,
+  ## starting with `directory` itself. Empty when the name has no recipe.
+  if repo.len == 0 or directory.len == 0:
+    return @[]
+  let target = repo / directory
+  if not dirExists(target):
+    return @[]
+  result.add(directory)
+  for candidate in aliasesOf(repo).getOrDefault(expandFilename(target), @[]):
+    if candidate != directory:
+      result.add(candidate)
+
+proc recipeIdentityNote*(repo, directory: string): string =
+  ## One line naming the recipe a package name builds from, or "" when the
+  ## name, its recipe directory and the declared name agree.
+  if repo.len == 0 or directory.len == 0:
+    return ""
+  let declared = recipeDeclaredName(repo, directory)
+  if declared.len == 0 or declared == directory:
+    return ""
+  let aliases = recipeAliases(repo, directory)
+  result = "'" & directory & "' builds from the recipe that declares name: '" &
+      declared & "'"
+  if aliases.len > 1:
+    result.add("; the same recipe is also published as: " &
+        aliases.filterIt(it != directory).join(", "))
+  result.add(" (one archive per requested name)")
 
 proc appenderInternal(r: string, a: string, b: string, c = "",
         removeInt = 0): string =

@@ -1,4 +1,8 @@
 import ../modules/transactions/barrier
+
+proc deferredFlock(fd, operation: cint): cint {.importc: "flock",
+    header: "<sys/file.h>".}
+var deferredNoFollow {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
 import os
 import osproc
 import std/httpclient
@@ -11,11 +15,14 @@ import sequtils
 import parsecfg
 import tables
 import ../modules/sqlite
+import ../modules/fileowners
+import std/sets
 import ../modules/config
 import ../../common/logging
 import ../modules/lockfile
 import ../modules/checksums
 import ../modules/runparser
+import ../modules/arch
 import ../modules/processes
 import ../modules/downloader
 import ../modules/config as kpkgConfig
@@ -131,6 +138,19 @@ proc installFilesAtomic(tx: Transaction, filesToInstall: seq[FileToInstall],
                         kpkgInstallTemp: string, root: string, backup: seq[string]) =
   ## Install files with transaction recording for rollback support.
 
+  # Pre-flight before anything is written or journaled: a file or symlink
+  # cannot replace a real directory. Raising here lets the caller roll back
+  # cleanly instead of dying mid-install with a dangling journal entry.
+  for f in filesToInstall:
+    if f.isDir:
+      continue
+    if dirExists(f.destPath) and not symlinkExists(f.destPath) and
+        not (f.relPath in backup):
+      raise newException(IOError, "'" & f.relPath &
+          "' is a directory on the target, cannot replace it with a " &
+          (if f.isSymlink: "symlink" else: "file") &
+          "; the package needs a preinstall step that migrates it")
+
   # First pass: create directories
   for f in filesToInstall:
     if f.isDir:
@@ -173,13 +193,144 @@ proc installProgress(index, percent, progressStart: int) =
     let scaled = progressStart + percent * (100 - progressStart) div 100
     progressUpdate(index, scaled, detail = "installing")
 
+const deferredPostinstallFile = "/var/lib/kpkg/deferred-postinstall"
+
+proc isForeignRootWithoutShell(root: string): bool =
+  ## True while installing into another root that has no /bin/sh yet.
+  let target = if root.len == 0: "/" else: root
+  try:
+    if expandFilename(target) == "/": return false
+  except OSError:
+    discard
+  not (fileExists(target & "/bin/sh") or symlinkExists(target & "/bin/sh"))
+
+proc safeDeferredStateFile(path, root: string): bool =
+  ## Refuse a deferred-install record or journal whose final component or
+  ## ancestor below `root` is a symlink. Following one inside a foreign root
+  ## can redirect host writes through a package-controlled link.
+  var st: Stat
+  if lstat(path.cstring, st) != 0 or not S_ISREG(st.st_mode): return false
+  let boundary = normalizedPath(absolutePath(root))
+  var ancestor = parentDir(path)
+  while ancestor.len > 0 and ancestor != boundary and
+      not ancestor.startsWith(boundary.strip(leading = false,
+          trailing = true, chars = {'/'}) & "/"):
+    if symlinkExists(ancestor): return false
+    var parentStat: Stat
+    if lstat(ancestor.cstring, parentStat) != 0 or
+        not S_ISDIR(parentStat.st_mode): return false
+    ancestor = parentDir(ancestor)
+  true
+
+proc requireHookRoot*(root, hook: string) =
+  ## Hooks are written for the target system. A foreign root without a shell
+  ## cannot run them; never fall back to executing them on the host.
+  if isForeignRootWithoutShell(root):
+    raise newException(IOError, "cannot run " & hook & " in foreign root " & root &
+        ": no /bin/sh; defer it or install a shell first")
+
+proc durableAppendLine(path, name: string) =
+  let f = open(path, fmAppend)
+  defer: f.close()
+  f.writeLine(name)
+  f.flushFile()
+  if fsync(cint(f.getFileHandle())) != 0:
+    raiseOSError(osLastError(), "cannot sync " & path)
+
+proc writeDeferredJournal(path, root: string, remaining: seq[string]) =
+  if fileExists(path) and not safeDeferredStateFile(path, root):
+    raise newException(IOError, "unsafe deferred postinstall journal: " & path)
+  durableWrite(path, remaining.join("\n") &
+      (if remaining.len > 0: "\n" else: ""))
+
+proc deferPostinstall(root, package: string) =
+  ## Remember a postinstall that cannot run yet: the first packages of a
+  ## fresh root (glibc, ...) are installed before any shell exists there, and
+  ## running their hooks on the host would change the wrong system.
+  let path = root & deferredPostinstallFile
+  createDir(parentDir(path))
+  let f = open(path, fmAppend)
+  defer: f.close()
+  durableAppendLine(path, package)
+  info "postinstall of " & package & " deferred until " & root & " has a shell"
+
+proc runDeferredPostinstalls(root: string) =
+  ## Run hooks deferred by deferPostinstall, inside the root, once it has a
+  ## shell. Failures are reported but do not fail the current install.
+  let path = root & deferredPostinstallFile
+  # Serialise the whole read/execute/rewrite sequence per root. Parallel
+  # install workers share one queue; without this lock they can both execute
+  # the same hook or overwrite each other's completion state.
+  let lockPath = path & ".lock"
+  createDir(parentDir(lockPath))
+  let lockFd = posix.open(lockPath.cstring,
+      O_CREAT or O_RDWR or deferredNoFollow, Mode(0o600))
+  if lockFd < 0 or deferredFlock(lockFd, 2) != 0: # LOCK_EX
+    if lockFd >= 0: discard posix.close(lockFd)
+    warn "cannot lock deferred postinstall queue " & lockPath
+    return
+  defer:
+    discard deferredFlock(lockFd, 8) # LOCK_UN
+    discard posix.close(lockFd)
+  if not safeDeferredStateFile(path, root) or isForeignRootWithoutShell(root):
+    return
+  # Completion journal: never drop the record file before hooks succeed. If a
+  # previous run removed it prematurely, the journal reconstructs the work.
+  let journalPath = path & ".journal"
+  if fileExists(journalPath) and not safeDeferredStateFile(journalPath, root):
+    return
+  var pending: seq[string]
+  if fileExists(journalPath):
+    for line in lines(journalPath):
+      let name = line.strip()
+      if name.len > 0 and name notin pending: pending.add(name)
+  else:
+    for line in lines(path):
+      let name = line.strip()
+      if name.len > 0 and name notin pending: pending.add(name)
+    writeDeferredJournal(journalPath, root, pending)
+  var remaining = pending
+  for name in pending:
+    let repo = findPkgRepo(name)
+    if repo.len == 0:
+      warn "deferred postinstall: no repository has " & name & ", skipping"
+      remaining = remaining.filterIt(it != name)
+      writeDeferredJournal(journalPath, root, remaining)
+      continue
+    try:
+      let pkg = runparser.parseRunfile(repo & "/" & name)
+      let fn = resolveHookFunction(pkg.run3Data.parsed, "postinstall", name)
+      if fn == "":
+        remaining = remaining.filterIt(it != name)
+        writeDeferredJournal(journalPath, root, remaining)
+        continue
+      let hctx = initRun3ContextFromParsed(pkg.run3Data.parsed, destDir = root,
+          srcDir = repo & "/" & name, buildRoot = root)
+      hctx.passthrough = true
+      configureHookRoot(hctx, root)
+      info "running deferred postinstall of " & name
+      if executeRun3Stage(hctx, pkg.run3Data.parsed, fn) != 0:
+        warn "deferred postinstall of " & name & " failed"
+        continue
+      remaining = remaining.filterIt(it != name)
+      writeDeferredJournal(journalPath, root, remaining)
+    except CatchableError as e:
+      warn "deferred postinstall of " & name & " failed: " & e.msg
+  if not safeDeferredStateFile(path, root): return
+  if remaining.len == 0:
+    removeFile(path)
+    if fileExists(journalPath): removeFile(journalPath)
+  else:
+    durableWrite(path, remaining.join("\n") & "\n")
+
 proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
         isParsed: false), manualInstallList: seq[string], isUpgrade = false,
                 kTarget = kpkgTarget(root), ignorePostInstall = false,
                 disablePkgInfo = false, ignorePreInstall = false,
                 basePackage = false, version = "", tarballPath = "",
                 keepTransaction = false, progressIndex = -1,
-                progressStart = 0, deferPostInstall = false) =
+                progressStart = 0, deferPostInstall = false,
+                targetArch = "") =
   ## Installs a package atomically with transaction support.
   ## If installation fails at any point, changes are rolled back.
   ## ignorePostInstall runs the hook and ignores failure. deferPostInstall
@@ -193,7 +344,10 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
       pkg = runf
     else:
       debug "parseRunfile ran, installPkg"
-      pkg = runparser.parseRunfile(repo&"/"&package)
+      # Resolve per-architecture keys for the install target, not the host: a
+      # cross install must run the target's `depends_<arch>` sub-packages.
+      pkg = runparser.parseRunfile(repo&"/"&package, arch = effectiveArch(
+              targetArch))
   except CatchableError:
     if keepTransaction:
       raise newException(IOError,
@@ -223,6 +377,7 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
   ctx.builtinEnv("ROOT", root)
   ctx.builtinEnv("DESTDIR", root)
   ctx.passthrough = true
+  configureHookRoot(ctx, root)
 
   # Check for conflicts
   for i in pkg.conflicts:
@@ -252,6 +407,7 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
   if isUpgradeActual:
     let preupgradeFunc = resolveHookFunction(pkg.run3Data.parsed, "preupgrade", package)
     if preupgradeFunc != "":
+      requireHookRoot(root, "preupgrade")
       if executeRun3Stage(ctx, pkg.run3Data.parsed, preupgradeFunc) != 0:
         fatal("preupgrade failed")
 
@@ -259,6 +415,7 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
   if not packageExists(package, root):
     let preinstallFunc = resolveHookFunction(pkg.run3Data.parsed, "preinstall", package)
     if preinstallFunc != "":
+      requireHookRoot(root, "preinstall")
       if executeRun3Stage(ctx, pkg.run3Data.parsed, preinstallFunc) != 0:
         if ignorePreInstall:
           warn "preinstall failed"
@@ -433,37 +590,60 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
             warn "installing anyway, but issues may occur"
             warn "this may be an error in the future"
 
-      # Phase 4: Backup existing files that will be replaced
-      backupExistingFiles(tx, filesToInstall, root, pkg)
+      # Phase 3b..6 hold the ownership lock: the plan reads disk and committed
+      # File rows, so no other install worker may write or commit an aliasing
+      # path between this package's plan and its DB commit.
+      withOwnershipLock:
+        # Phase 3b: Resolve ownership across path aliases (bin -> usr/bin ...).
+        # A symlink must not replace a real file another package owns, and an
+        # entry that replaces another package's symlink takes that file over.
+        var entries: seq[OwnershipEntry]
+        for f in filesToInstall:
+          if not f.isDir:
+            entries.add((relPath: f.relPath, isSymlink: f.isSymlink))
+        let ownership = planOwnership(root, package, entries,
+            loadOwnerIndex(root))
+        for m in ownership.warnings:
+          warn m
+        for m in ownership.notes:
+          info m
+        if ownership.skip.len > 0:
+          filesToInstall = filesToInstall.filterIt(it.relPath notin ownership.skip)
 
-      # Phase 5: Install files with transaction recording
-      installFilesAtomic(tx, filesToInstall, kpkgInstallTemp, root, pkg.backup)
+        # Phase 4: Backup existing files that will be replaced
+        backupExistingFiles(tx, filesToInstall, root, pkg)
 
-      installProgress(progressIndex, 72, progressStart)
+        # Phase 5: Install files with transaction recording
+        installFilesAtomic(tx, filesToInstall, kpkgInstallTemp, root, pkg.backup)
 
-      # Phase 6: Update database (after all files are installed)
-      var mI = false
-      if package in manualInstallList:
-        debug "Setting as manually installed"
-        mI = true
+        installProgress(progressIndex, 72, progressStart)
 
-      # Use database transaction for atomicity
-      beginTransaction(root)
-      try:
-        var pkgType = newPackage(package, pkgVersion, pkg.release, pkg.epoch,
-                pkg.deps.join("!!k!!"), pkg.bdeps.join("!!k!!"),
-                pkg.backup.join("!!k!!"), pkg.replaces.join("!!k!!"),
-                pkg.license.join("!!k!!"), pkg.desc,
-                mI, pkg.isGroup, basePackage, root)
+        # Phase 6: Update database (after all files are installed)
+        var mI = false
+        if package in manualInstallList:
+          debug "Setting as manually installed"
+          mI = true
 
-        # Add file entries to database
-        pkgSumsToSQL(kpkgInstallTemp&"/pkgsums.ini", pkgType, root)
+        # Use database transaction for atomicity
+        beginTransaction(root)
+        try:
+          var pkgType = newPackage(package, pkgVersion, pkg.release, pkg.epoch,
+                  pkg.deps.join("!!k!!"), pkg.bdeps.join("!!k!!"),
+                  pkg.backup.join("!!k!!"), pkg.replaces.join("!!k!!"),
+                  pkg.license.join("!!k!!"), pkg.desc,
+                  mI, pkg.isGroup, basePackage, root)
 
-        commitTransaction(root)
-      except:
-        rollbackTransaction(root)
-        tx.rollback()
-        raise
+          # Add file entries to database, minus entries we declined to write,
+          # and hand over files this package replaced from other packages.
+          pkgSumsToSQL(kpkgInstallTemp&"/pkgsums.ini", pkgType, root,
+              ownership.skip)
+          dropFileOwnership(ownership.drops, root)
+
+          commitTransaction(root)
+        except:
+          rollbackTransaction(root)
+          tx.rollback()
+          raise
 
       installProgress(progressIndex, 86, progressStart)
 
@@ -497,9 +677,15 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
     discard execProcess(ldconfigCmd)
 
     # Phase 7: Run postinstall (BEFORE cleanup so rollback is possible)
+    configureHookRoot(ctx, root)
+    runDeferredPostinstalls(root)
     let postinstallFunc = resolveHookFunction(pkg.run3Data.parsed,
         "postinstall", package)
-    if not deferPostInstall and postinstallFunc != "":
+    if not deferPostInstall and postinstallFunc != "" and
+        isForeignRootWithoutShell(root):
+      deferPostinstall(root, package)
+    elif not deferPostInstall and postinstallFunc != "":
+      requireHookRoot(root, "postinstall")
       if executeRun3Stage(ctx, pkg.run3Data.parsed, postinstallFunc) != 0:
         if ignorePostInstall:
           warn "postinstall failed"
@@ -515,6 +701,7 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
       let postupgradeFunc = resolveHookFunction(pkg.run3Data.parsed,
           "postupgrade", package)
       if postupgradeFunc != "":
+        requireHookRoot(root, "postupgrade")
         if executeRun3Stage(ctx, pkg.run3Data.parsed, postupgradeFunc) != 0:
           tx.rollback()
           rollbackTransaction(root)
@@ -559,7 +746,8 @@ proc installPkg*(repo: string, package: string, root: string, runf = runFile(
                 disablePkgInfo = false, ignorePreInstall = false,
                 basePackage = false, version = "", tarballPath = "",
                 keepTransaction = false, progressIndex = -1,
-                progressStart = 0, deferPostInstall = false) =
+                progressStart = 0, deferPostInstall = false,
+                targetArch = "") =
   createLockfile()
   defer: removeLockfile()
   assertNoAbandonedHistory(if root == "": "/" else: root)
@@ -571,7 +759,7 @@ proc installPkg*(repo: string, package: string, root: string, runf = runFile(
     installPkgImpl(repo, package, root, runf, manualInstallList, isUpgrade,
         kTarget, ignorePostInstall, disablePkgInfo, ignorePreInstall,
         basePackage, version, tarballPath, keepTransaction, progressIndex,
-        progressStart, deferPostInstall)
+        progressStart, deferPostInstall, targetArch)
 
 proc canDownloadBinary*(package: string, version: string, binrepos: seq[string],
         kTarget: string): bool =
@@ -849,6 +1037,7 @@ type
     progressIndex: int
     progressStart: int
     idx: int
+    targetArch: string
 
   InstallResult = object
     idx: int
@@ -897,7 +1086,8 @@ proc installWorkerThread(state: ptr InstallChannelState) {.thread.} =
           # run3 parsing has process-global mutable state. Parse under a lock,
           # then execute the package outside it.
           var parsedRunf: runFile
-          parsedRunf = runparser.parseRunfile(item.repo & "/" & item.name)
+          parsedRunf = runparser.parseRunfile(item.repo & "/" & item.name,
+              arch = item.targetArch)
           progressUpdate(item.progressIndex, item.progressStart,
               detail = "installing")
           installPkg(item.repo, item.name, item.root, runf = parsedRunf,
@@ -905,7 +1095,8 @@ proc installWorkerThread(state: ptr InstallChannelState) {.thread.} =
               kTarget = item.kTarget, basePackage = item.basePackage,
               version = item.version, keepTransaction = item.keepTransaction,
               progressIndex = item.progressIndex,
-              progressStart = item.progressStart)
+              progressStart = item.progressStart,
+              targetArch = item.targetArch)
           progressUpdate(item.progressIndex, 100, finished = true, ok = true,
               detail = "done")
           state[].resultChan.send(InstallResult(idx: item.idx, ok: true,
@@ -1124,7 +1315,8 @@ proc install_bin(packages: seq[string], binrepos: seq[string], root: string,
                 ignoreDownloadErrors = false, forceDownloadPackages = @[""],
                 basePackage = false,
                 commitContexts: Table[string, InstallCommitContext] = initTable[
-                    string, InstallCommitContext]()) =
+                    string, InstallCommitContext](),
+                targetArch = "") =
   ## Downloads and installs binaries.
   ##
   ## For commit-based installs:
@@ -1195,7 +1387,8 @@ proc install_bin(packages: seq[string], binrepos: seq[string], root: string,
         let itemRepo = if pkgParsed.repo != "": pkgParsed.repo
                        else: findPkgRepo(pkgParsed.name)
         var itemRunf: runFile
-        itemRunf = runparser.parseRunfile(itemRepo & "/" & pkgParsed.name)
+        itemRunf = runparser.parseRunfile(itemRepo & "/" & pkgParsed.name,
+            arch = effectiveArch(targetArch))
 
         var versionToUse = pkgParsed.version
         if pkgParsed.commit != "" and pkgParsed.name in commitContexts and
@@ -1218,7 +1411,8 @@ proc install_bin(packages: seq[string], binrepos: seq[string], root: string,
             deps: itemRunf.deps, conflicts: itemRunf.conflicts,
             replaces: itemRunf.replaces, isGroup: itemRunf.isGroup,
             keepTransaction: true, progressIndex: installItems.len,
-            progressStart: 45, idx: installItems.len))
+            progressStart: 45, idx: installItems.len,
+            targetArch: effectiveArch(targetArch)))
 
       # A single requested package has no independent work to schedule. Keep
       # this common path on the caller thread: successive rootfs installs must
@@ -1232,7 +1426,8 @@ proc install_bin(packages: seq[string], binrepos: seq[string], root: string,
         installPkg(item.repo, item.name, item.root,
             manualInstallList = if item.manual: @[item.name] else: @[],
             kTarget = item.kTarget, basePackage = item.basePackage,
-            version = item.version, keepTransaction = false)
+            version = item.version, keepTransaction = false,
+            targetArch = item.targetArch)
         return
 
       var progressRows = initTable[string, int]()
@@ -1461,6 +1656,9 @@ proc install*(promptPackages: seq[string], root = "/", yes: bool = false,
 
   var deps: seq[string]
   let init = getInit(root)
+  # Per-architecture runfile keys are resolved for the install target, so a
+  # cross install pulls the target's `depends_<arch>` closure.
+  let targetArch = archNameFromTarget(target)
 
   var packages: seq[string]
 
@@ -1498,7 +1696,7 @@ proc install*(promptPackages: seq[string], root = "/", yes: bool = false,
     try:
       deps = dephandler(packages, root = root,
               commit = commitForDeps, commitRepo = commitRepoForDeps,
-              headRunfileCache = headCacheForDeps)
+              headRunfileCache = headCacheForDeps, targetArch = targetArch)
     except CatchableError:
       error("Dependency detection failed")
       quit(1)
@@ -1510,9 +1708,22 @@ proc install*(promptPackages: seq[string], root = "/", yes: bool = false,
 
     deps = deduplicate(deps&packages)
 
-    let gD = getDependents(deps, root = root)
+    var gD = getDependents(deps, root = root)
     if not isEmptyOrWhitespace(gD.join("")):
       deps = deps&gD
+
+    # Excludes (kpkg.conf and -e) also cover what kpkg added on its own:
+    # dependencies and dependents scheduled for reinstall.
+    let ex = partitionExcluded(deps,
+        proc(n: string): string = findPkgRepo(n),
+        proc(n: string): bool = packageExists(n, root))
+    for n in ex.skipped:
+      info "skipping " & n & ": excluded, keeping the installed version"
+    if ex.missing.len > 0:
+      fatal "cannot install: required but excluded and not installed: " &
+          ex.missing.join(", ")
+    deps = ex.kept
+    gD = gD.filterIt(it in deps)
 
     printPackagesPrompt(deps.join(" "), yes, no, dependents = gD, binary = true)
 
@@ -1526,7 +1737,8 @@ proc install*(promptPackages: seq[string], root = "/", yes: bool = false,
               downloadOnly = downloadOnly, manualInstallList = promptPackages,
               kTarget = kTarget, forceDownload = forceDownload,
               ignoreDownloadErrors = ignoreDownloadErrors,
-              basePackage = basePackage, commitContexts = commitCtxs)
+              basePackage = basePackage, commitContexts = commitCtxs,
+              targetArch = targetArch)
 
     staleprocs.printStaleWarning()
 

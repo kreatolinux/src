@@ -20,6 +20,7 @@ type
       exitCode: int) {.nimcall.}
   MacroHook* = proc(ctx: ExecutionContext, name: string, args: seq[
       string]): int {.nimcall.}
+  FileHook* = proc(ctx: ExecutionContext, path, content: string): int {.nimcall.}
 
   ExecutionContext* = ref object of RootObj
     ## Context for executing Kongue code
@@ -37,6 +38,8 @@ type
     buildRoot*: string ## Build root directory
     packageName*: string ## Package name
     silent*: bool ## Suppress output
+    shellVariables*: bool ## Leave undefined `$name` references for the shell
+                          ## that will run the text; see resolveVariables
     callDepth*: int ## Current custom-function nesting depth
     maxCallDepth*: int ## Ceiling for callDepth; see utils.defaultMaxCallDepth
     # Hooks for extensibility
@@ -44,6 +47,8 @@ type
     commandResultHook*: CommandResultHook ## Legacy captured command callback
     commandResultContextHook*: CommandResultContextHook ## Context-aware callback
     macroHook*: MacroHook ## Custom macro execution hook
+    writeHook*: FileHook ## Sandboxed replacement for `write`
+    appendHook*: FileHook ## Sandboxed replacement for `append`
 
 proc initExecutionContext*(destDir: string = "", srcDir: string = "",
         buildRoot: string = "", packageName: string = ""): ExecutionContext =
@@ -73,10 +78,13 @@ proc initExecutionContext*(destDir: string = "", srcDir: string = "",
   result.buildRoot = buildRoot
   result.packageName = packageName
   result.silent = false
+  result.shellVariables = false
   result.execHook = nil
   result.commandResultHook = nil
   result.commandResultContextHook = nil
   result.macroHook = nil
+  result.writeHook = nil
+  result.appendHook = nil
 
 proc setVariable*(ctx: ExecutionContext, name: string, value: string) =
   ## Set a global variable
@@ -91,7 +99,11 @@ proc setObjectVariable*(ctx: ExecutionContext, name: string, value: VarValue) =
   ctx.objectVariables[name] = value
 
 proc getVariable*(ctx: ExecutionContext, name: string): string =
-  ## Get a variable value (checks local, then global, then built-in)
+  ## Get a variable value (checks local, then global, then built-in).
+  ## Marker bytes stay here: a value stored with ``\$`` must not be changed
+  ## into an expandable reference before a shell command is assembled. Callers
+  ## that print or write a value resolve it and restore the markers; the exec
+  ## boundary shell-escapes them.
   if ctx.localVars.hasKey(name):
     return ctx.localVars[name]
   if ctx.variables.hasKey(name):

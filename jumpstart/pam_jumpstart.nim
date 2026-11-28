@@ -24,10 +24,15 @@ const
   MaxPamResponseBytes* = 1024 * 1024
   DaemonSocketWaitMs* = 10_000
     ## §7.6 step 4.5: the daemon waits up to 10 s for the user socket.
-  ResponseTimeoutMs* = 15_000
+  DaemonReadyWaitMs* = 20_000
+    ## Then up to 20 s more for the user daemon to finish its startup
+    ## (session_runtime_linux.UserReadyWaitMs). Readiness is best-effort: the
+    ## daemon logs an absent 'R' but still reports the session as started.
+  ResponseTimeoutMs* = 35_000
     ## How long the module waits for the answer: longer than the daemon's
-    ## own socket wait plus its spawn work, so a slow user daemon start is
-    ## answered rather than cut off by a closed connection.
+    ## own socket wait plus its readiness wait plus its spawn work, so a slow
+    ## user daemon start is answered rather than cut off by a closed
+    ## connection. Login is not gated on the readiness byte.
   SessionDataName* = "jumpstart-session-id"
 
 type

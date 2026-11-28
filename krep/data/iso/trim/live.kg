@@ -1,0 +1,84 @@
+# Live ISO trim policy, selected with `krep iso --trim live`.
+#
+# Applied to krep's private staged copy of the rootfs, never to the input.
+# Keeps everything a running GNOME desktop needs and drops what only building
+# software or reading documentation needs.  Patterns are rootfs-relative;
+# `**` matches any number of path components, and a matched directory is
+# removed as a whole.
+schema_version: "1"
+
+# Development files first: headers, static and libtool archives, pkg-config,
+# CMake package files, autoconf macros, GObject-introspection XML (the
+# runtime uses the compiled typelibs in usr/lib/girepository-1.0) and Vala
+# bindings.  (A comment may also stand on its own line right after the key.)
+remove:
+  - "usr/include"
+  - "usr/lib/*/include"
+  - "**/*.a"
+  - "**/*.la"
+  # mozjs140 installs its static library under this unusual name (~700 MB).
+  - "usr/lib/libjs_static.ajs"
+  - "usr/lib/pkgconfig"
+  - "usr/share/pkgconfig"
+  - "usr/lib/cmake"
+  - "usr/share/aclocal"
+  - "usr/share/gir-1.0"
+  - "usr/share/vala"
+  - "usr/share/vala-*"
+  # Kernel build tree (headers plus an unstripped vmlinux, ~600 MB). Out of
+  # tree module builds do not happen on a live medium.
+  - "usr/lib/modules/*/build"
+  - "usr/lib/modules/*/source"
+  # Python's own regression test suite.
+  - "usr/lib/python3*/test"
+  # Documentation.  GNOME's in-app help (usr/share/help) is kept.
+  - "usr/share/doc"
+  - "usr/share/gtk-doc"
+  - "usr/share/devhelp"
+  - "usr/share/man"
+  - "usr/share/info"
+
+# Message catalogs for these languages are kept; C/POSIX always are.  The
+# image only ships the C locale (no locale-archive), so other catalogs are
+# never used.  usr/share/i18n is kept so localedef can still generate locales.
+keep_locales:
+  - "en"
+locale_dirs:
+  - "usr/share/locale"
+  - "usr/share/help"
+
+# Strip debug information and unneeded symbols from ELF executables and
+# libraries (--strip-unneeded) and debug info from kernel modules and other
+# relocatable objects (--strip-debug).  Firmware and /boot are never stripped.
+strip_elf: "true"
+# Keep the dynamic loader's and libthread_db's symbol tables: valgrind and
+# gdb's thread support need them, and they cost little.
+strip_exclude:
+  - "usr/lib/ld-linux-*"
+  - "lib/ld-linux-*"
+  - "**/libthread_db*"
+
+# Firmware: only blobs for datacenter hardware that a live desktop cannot
+# meaningfully use (switch ASICs, SmartNICs, 25-100G server NICs, crypto
+# accelerators).  GPU, Wi-Fi, Bluetooth, SoC (qcom, mediatek, ...) and
+# ordinary NIC firmware is all kept: many arm64 drivers request firmware by
+# device-tree name, so "only what modules declare" is not a safe rule.
+# Use `krep iso --firmware keep` to ship every blob.
+firmware: "trim"
+firmware_exclude:
+  - "netronome"
+  - "mellanox"
+  - "mrvl/prestera"
+  - "qed"
+  - "liquidio"
+  - "cxgb4"
+  - "intel/ice"
+  - "intel/qat"
+  - "qcom/qdu100"
+  - "ql2*_fw.bin"
+
+# zstd decompresses quickly at boot and compresses close to xz at level 19.
+# The live kernel needs CONFIG_SQUASHFS_ZSTD (set in the Kreato kernel).
+squashfs_compression: "zstd"
+squashfs_compression_level: "19"
+squashfs_block_size: "1M"

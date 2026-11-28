@@ -1,0 +1,31 @@
+[
+ 4,
+ {
+  "gnome-bluetooth": {
+   "42.8": {
+    "tar.xz": "42/gnome-bluetooth-42.8.tar.xz"
+   },
+   "46.2": {
+    "tar.xz": "46/gnome-bluetooth-46.2.tar.xz"
+   },
+   "47.0": {
+    "tar.xz": "47/gnome-bluetooth-47.0.tar.xz"
+   },
+   "47.1": {
+    "tar.xz": "47/gnome-bluetooth-47.1.tar.xz"
+   },
+   "47.2": {
+    "tar.xz": "47/gnome-bluetooth-47.2.tar.xz"
+   },
+   "47.alpha": {
+    "tar.xz": "47/gnome-bluetooth-47.alpha.tar.xz"
+   },
+   "47.beta": {
+    "tar.xz": "47/gnome-bluetooth-47.beta.tar.xz"
+   },
+   "47.rc": {
+    "tar.xz": "47/gnome-bluetooth-47.rc.tar.xz"
+   }
+  }
+ }
+]

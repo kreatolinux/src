@@ -148,7 +148,18 @@ Flags:
 * **--prefix**: Installation prefix (default: `/usr`).
 * **--autocd**: If `true`, automatically changes into the directory.
 
-Any other flags are passed directly to the underlying build system.
+Any other flags are passed directly to the underlying build system. Each argument is
+one shell word: it ends at whitespace, so `-Dadmin_group=wheel ${extraArgs}` is two
+arguments and not one. A Kongue variable reference in an argument is expanded before
+the macro runs, and an argument that expands to nothing is dropped, so a variable that
+is only set on some branches can be passed unconditionally:
+
+```bash
+build {
+    local extraArgs = "-Delogind=true -Dsystemdsystemunitdir=no"
+    macro build --libdir=/usr/lib -Dadmin_group=wheel ${extraArgs}
+}
+```
 
 Example:
 ```bash
@@ -182,6 +193,7 @@ Usage: `macro test [--meson|--cmake|--ninja|--make|--autotools|--configure] [FLA
 
 ## SOURCE AND DEPENDENCY VARIABLES
 * **sources**: Source URLs of your package. Can be specified as a list. Supports git URLs as shown in the example.
+* **sources arch**: Sources for one architecture, where `arch` is kpkg's normalized architecture name -- the same value `KPKG_ARCH` carries (`x86_64`, `aarch64`, `armv7l`, `armv6l`, `riscv64`, `ppc64le`, `ppc64`, `s390x`, `loongarch64`, `x86`). The list is appended after `sources` for the target architecture only, so a patch or tarball every architecture needs stays in `sources`. Upstream spellings are normalized first, so `sources_arm64:` and `sources_aarch64:` are the same list, as are `sources_amd64:`, `sources_x64:` and `sources_x86_64:`.
 * **depends**: Runtime dependencies of your package. Supports version specifications like:
   - `test<=1.8.1`: Less than or equal to version 1.8.1
   - `test=1.8.1`: Exactly version 1.8.1
@@ -194,13 +206,86 @@ Usage: `macro test [--meson|--cmake|--ninja|--make|--autotools|--configure] [FLA
   - `depends packagename+: "packagename"` to add a dependency
   - `depends packagename-: "packagename"` to remove a dependency
   - `depends packagename: "packagename"` to replace dependencies completely
+* **depends arch**: Dependencies for one architecture, using the same architecture names and aliases as `sources arch`. They are added to `depends` for the target architecture only. `build_depends arch` and `bootstrap_depends arch` work the same way. A qualifier that is not a known architecture is still read as a sub-package name, so glibc's `depends_aarch64_linux_gnu_glibc` keeps addressing its sub-package.
 
 ## CHECKSUM VARIABLES
 * **sha256sum**: SHA-256 checksums of the sources. Should align with the sources in order.
 * **sha512sum**: SHA-512 checksums of the sources. Should align with the sources in order.
 * **b2sum**: BLAKE2 checksums of the sources. Should align with the sources in order.
+* **sha256sum arch**, **sha512sum arch**, **b2sum arch**: Checksums for one architecture's `sources arch` list. Every group has its own parallel list, so the entries line up with that group's sources and not with the combined list, and a group must have exactly as many checksums as it has sources. A group may only use one checksum family: `sha256sum_aarch64` and `b2sum_aarch64` cannot both describe `sources_aarch64`.
 
 Do mind that Git repositories don't have the checksum ability. You can use `SKIP` for git sources as this value is ignored.
+
+### PER-ARCHITECTURE SOURCES AND DEPENDENCIES
+A package whose upstream publishes a separate file per architecture -- a prebuilt browser
+binary, a firmware blob, a cross toolchain -- declares one source group per architecture
+instead of listing every architecture's file in `sources` and picking one at build time.
+The group that matches the target architecture is appended after the common `sources`
+entries, so a patch that every architecture needs stays in one place:
+
+```bash
+name: "vivaldi"
+version: "8.3.4191.44"
+release: "1"
+description: "An advanced browser made with the power user in mind"
+
+# Common to every architecture: a local patch the build applies.
+sources:
+  - "vivaldi-desktop.patch"
+sha256sum:
+  - "6b1e0d1c8a0cbb1a4d0e6a3f6b9d1f2c9a7e5d3b1c8f0a2e4d6b8c0a1e3f5d7b"
+
+# One .deb per architecture, each with its own parallel checksum list.
+sources_arm64:
+  - "https://downloads.vivaldi.com/stable/vivaldi-stable_${version}-1_arm64.deb"
+sha256sum_arm64:
+  - "f8a9cddd25a939123c6b570af5ff9aa133483fc1642423cdee28dfc1dd3022f2"
+sources_amd64:
+  - "https://downloads.vivaldi.com/stable/vivaldi-stable_${version}-1_amd64.deb"
+sha256sum_amd64:
+  - "67edd2d1476397ec537cf8f2bfcd482bba47e62eb438d77eb704f9314adcd2cb"
+
+# A .deb is an `ar` archive, so kpkg's extractor leaves it alone; `prepare`
+# unpacks the one that was downloaded.
+extract: false
+
+depends:
+  - "gtk3"
+  - "nss"
+# A dependency only the arm64 build needs.
+depends_aarch64:
+  - "vulkan-loader"
+build_depends:
+  - "libarchive"
+# A build-time dependency only the arm64 build needs.
+build_depends_aarch64:
+  - "binutils"
+
+prepare {
+  # Exactly one .deb is in the source directory, because only the target
+  # architecture's group was downloaded. The shell glob picks it up.
+  exec "mkdir -p deb"
+  exec "bsdtar -xf vivaldi-stable_*.deb -C deb"
+  exec "bsdtar -xf deb/data.tar.xz"
+}
+
+package {
+  exec "mkdir -p \"$ROOT/opt\""
+  exec "cp -a opt/vivaldi \"$ROOT/opt/vivaldi\""
+}
+```
+
+Rules:
+
+* **Selection**: only the target architecture's group is used, and the target is what `--target` names. `--target=default` means the host architecture. A cross build therefore downloads the target's file and never the builder's.
+* **Appending**: architecture entries come after the common `sources` entries and do not replace them. Sources are downloaded and verified in that order, so a shared local patch is fetched once and an architecture's file is fetched only for that architecture.
+* **Checksums**: every group has its own parallel checksum list, with exactly as many entries as that group has sources, and every group uses exactly one checksum family (sha256, sha512 or b2).
+* **Aliases**: upstream spellings are normalized before the key is matched, so `sources_arm64:` and `sources_aarch64:` address the same group, as do `sources_amd64:`, `sources_x64:` and `sources_x86_64:`.
+* **Spelling**: `sources_aarch64:` and `sources aarch64:` parse identically. `krep fmt` rewrites the space-separated form to the underscore form.
+* **Dependencies**: `depends arch`, `build_depends arch` and `bootstrap_depends arch` add dependencies for the target architecture only, and follow the same alias rules. A qualifier that is not a known architecture is still read as a sub-package name, so glibc's `depends_aarch64_linux_gnu_glibc` keeps addressing its sub-package.
+* **Tooling**: `kpkg info` lists every group with its entry count, `krep lint` checks each group (known architecture, one checksum family, matching entry counts, no two groups for one architecture) and `krep update` refreshes each group's checksums independently.
+
+**When to use it.** Use a per-architecture group when upstream publishes a different artifact per architecture and a build only ever needs one of them. A single `sources:` list cannot express it: sources are resolved while the runfile is parsed, before `KPKG_ARCH` is defined, so a URL cannot refer to `${KPKG_ARCH}` and every architecture's file would be downloaded, checksummed and cached on every build. Declare each architecture's file in its own group, let the parser select the target's, and unpack whatever `prepare` finds.
 
 ## OPTIONAL VARIABLES
 * **epoch**: Only use when versioning logic fails for the package.
@@ -222,7 +307,9 @@ Do mind that Git repositories don't have the checksum ability. You can use `SKIP
 * **postinstall**: Runs after the package is installed.
 * **preupgrade**: Runs before an upgrade occurs.
 * **postupgrade**: Runs after an upgrade completes.
-* **postremove**: Runs after the package is removed.
+* **postremove**: Runs after the package is removed. When removing from a
+  foreign root, the hook runs inside that root when it has `/bin/sh`; if the
+  target has no shell the hook is skipped rather than executed on the host.
 * **package packagename**: Installation function for a sub-package. Allows packaging multiple components in the same runfile. The space-separated syntax is preferred, but the legacy underscore syntax (`package_packagename {}`) is also supported for backward compatibility.
 
 ## BUILT-IN OBJECTS

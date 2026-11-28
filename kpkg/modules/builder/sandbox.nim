@@ -27,6 +27,8 @@ import ../processes
 import ../commonPaths
 import ../commonTasks
 import ../runparser
+import ../versioncmp
+import ../arch
 import ../sqlite
 import ../../commands/installcmd
 import ../../modules/telemetry/main as telemetry
@@ -72,6 +74,221 @@ proc shouldRunSandboxPostInstall*(deferPostInstall,
         ignorePostInstall: bool): bool =
   not deferPostInstall and not ignorePostInstall
 
+type
+  SandboxArchiveDep* = object
+    ## A sandbox dependency that must come from a binary archive instead of the
+    ## copy taken out of the build root.
+    package*: string
+    version*: string
+    archive*: string
+
+proc planSandboxArchiveDeps*(candidates: seq[string],
+        installedVersion: proc(pkg: string): string,
+        recipeVersion: proc(pkg: string): string,
+        localArchive: proc(pkg, version: string): string,
+        fetchArchive: proc(pkg, version: string): string,
+        includeStaleInstalled = true): seq[SandboxArchiveDep] =
+  ## Decide which sandbox dependencies are installed from their archives.
+  ##
+  ## Copying a dependency out of the build root freezes it at whatever version
+  ## the root has: a dependency whose recipe is newer is upgraded inside the
+  ## sandbox, and one that is installed nowhere was built earlier in this run
+  ## with --dontInstall, so its archive is the only copy. A newer installed
+  ## dependency keeps the root copy. A stale installed dependency may be fetched
+  ## from a binary repository; one that is missing entirely is taken from the
+  ## local archive cache only, because a build in this run already produces it.
+  var seen = initHashSet[string]()
+  for candidate in candidates:
+    let pkg = dependencyName(candidate)
+    if pkg.len == 0 or pkg in seen:
+      continue
+    seen.incl(pkg)
+
+    let wanted = recipeVersion(pkg)
+    if wanted.len == 0:
+      continue
+    let have = installedVersion(pkg)
+    # Only an upgrade replaces the root copy: a recipe that lags behind the
+    # installed version must not downgrade the sandbox.
+    if have.len > 0 and compareVersions(have, wanted) >= 0:
+      continue
+
+    var archive: string
+    if have.len == 0:
+      archive = localArchive(pkg, wanted)
+    elif includeStaleInstalled:
+      archive = localArchive(pkg, wanted)
+      if archive.len == 0:
+        archive = fetchArchive(pkg, wanted)
+    if archive.len == 0:
+      continue
+
+    result.add(SandboxArchiveDep(package: pkg, version: wanted,
+        archive: archive))
+
+proc sandboxRepoRunfile(pkg: string, targetArch: string,
+        cache: var Table[string, runFile]): runFile =
+  ## Metadata of a package's repository recipe; empty when it has none.
+  ##
+  ## parseRunfile() exits the process on a broken or absent runfile, so the
+  ## recipe file is checked before it is parsed.
+  if cache.hasKey(pkg):
+    return cache[pkg]
+  var rf = runFile(isParsed: false)
+  try:
+    let repo = findPkgRepo(pkg)
+    if repo.len > 0 and (fileExists(repo & "/" & pkg & "/run") or
+        fileExists(repo & "/" & pkg & "/run3")):
+      rf = parseRunfile(repo & "/" & pkg, arch = targetArch)
+  except CatchableError:
+    debug "sandbox: could not parse the recipe for " & pkg & ": " &
+        getCurrentExceptionMsg()
+  cache[pkg] = rf
+  return rf
+
+proc removeCopiedFiles(installRoot: string, files: seq[string]) =
+  ## Drop the payload of the superseded root copy from the sandbox: files the
+  ## new version does not ship would otherwise stay next to it. Directories are
+  ## kept, they hold nothing of the old version once its files are gone.
+  let base = normalizedPath(absolutePath(installRoot))
+  for rel in files:
+    if rel.len == 0 or rel.isAbsolute:
+      continue
+    let path = normalizedPath(base / rel)
+    # The list comes from the build root's database, so a `..` entry must not
+    # reach outside the overlay.
+    if path == base or not path.startsWith(base & "/"):
+      continue
+    if symlinkExists(path) or fileExists(path):
+      removeFile(path)
+
+proc applySandboxArchiveDeps*(plan: seq[SandboxArchiveDep],
+        installRoot, kTarget, targetArch: string,
+        repoOf: proc(pkg: string): string,
+        copiedFiles: proc(pkg: string): seq[string] = nil): seq[string] =
+  ## Install planned dependencies from their archives into installRoot.
+  ##
+  ## installRoot is the overlay upper dir of the build, never the host: the
+  ## packages must be visible to this build (and to the dependency metadata
+  ## written into its archive) only. copiedFiles returns the files the root
+  ## copy of a package wrote there, so an upgrade replaces it instead of
+  ## accumulating next to it.
+  for dep in plan:
+    # The copied old version is the only copy in the sandbox, so the archive is
+    # proved readable before anything is touched.
+    if not archiveUsable(dep.archive):
+      warn "sandbox: keeping the old copy of " & dep.package & ": archive " &
+          dep.archive & " is corrupt or truncated"
+      continue
+    info "sandbox: installing " & dep.package & "-" & dep.version &
+        " from its archive"
+    let stale = if copiedFiles.isNil: @[] else: copiedFiles(dep.package)
+    # Postinstall hooks run for every sandbox dependency in the merged overlay
+    # where the environment libraries are visible; defer them here.
+    try:
+      installPkg(repoOf(dep.package), dep.package, installRoot,
+          manualInstallList = @[], kTarget = kTarget, tarballPath = dep.archive,
+          ignorePostInstall = true, deferPostInstall = true,
+          targetArch = targetArch, keepTransaction = true)
+    except CatchableError:
+      warn "sandbox: could not install " & dep.package & "-" & dep.version &
+          " from " & dep.archive & ": " & getCurrentExceptionMsg()
+      continue
+    # Drop what the superseded copy shipped and the new version does not: the
+    # copy registers package metadata without file rows, so the installer
+    # cannot find the old version's files itself.
+    let fresh = getListFiles(dep.package, installRoot)
+    removeCopiedFiles(installRoot, stale.filterIt(it notin fresh))
+    result.add(dep.package)
+
+proc installSandboxArchiveDeps*(pkgName: string, copiedDeps: seq[string],
+        sandboxCfg: SandboxConfig, kTarget: string,
+        includeStaleInstalled = true,
+        skip: seq[string] = @[]): seq[string] =
+  ## Install the dependencies the root copy cannot provide correctly from their
+  ## archives into the overlay upper dir, and return the packages installed.
+  ##
+  ## The build root is only read, so the host installation is never touched.
+  ## Packages in `skip` are installed by dedicated paths elsewhere in the
+  ## sandbox and must not be touched here.
+  let root = sandboxCfg.root
+  let targetArch = archNameFromTarget(sandboxCfg.sandboxTarget)
+  let binrepos = getConfigValue("Repositories", "binRepos").split(" ")
+  # A source build only downloads a dependency binary when the run asked for
+  # binary packages.
+  let useBinaries = sandboxCfg.binCache and
+      binrepos.filterIt(it.len > 0).len > 0
+
+  var recipes = initTable[string, runFile]()
+
+  proc installedVersion(pkg: string): string =
+    try:
+      if packageExists(pkg, root):
+        return getPackage(pkg, root).version
+    except CatchableError:
+      debug "sandbox: could not read the installed version of " & pkg
+    return ""
+
+  proc recipeVersion(pkg: string): string =
+    let rf = sandboxRepoRunfile(pkg, targetArch, recipes)
+    # A group has no archive of its own, only its members do.
+    if not rf.isParsed or rf.isGroup or rf.versionString.len == 0:
+      return ""
+    return rf.versionString
+
+  proc localArchive(pkg, version: string): string =
+    let path = archivePathFor(pkg, version, kTarget)
+    if fileExists(path):
+      return path
+    return ""
+
+  proc fetchArchive(pkg, version: string): string =
+    if not useBinaries:
+      info "sandbox: no local archive of " & pkg & "-" & version &
+          ", keeping the older copy from the build root (binary packages are " &
+          "not enabled for this build)"
+      return ""
+    info "sandbox: fetching " & pkg & "-" & version & " from a binary repository"
+    down_bin(pkg, binrepos, kpkgEnvPath, offline = false,
+        ignoreDownloadErrors = true, kTarget = kTarget, version = version)
+    return localArchive(pkg, version)
+
+  var excluded = initHashSet[string]()
+  for name in skip & @[pkgName]:
+    excluded.incl(dependencyName(name))
+
+  var candidates = copiedDeps
+  # A package built earlier in this run is installed nowhere when the caller
+  # asked for --dontInstall, so the installed closure cannot list it and the
+  # declared dependency closure is the only way to find it. Without that flag
+  # every dependency reaches the root during this run, and parsing every recipe
+  # again would only be wasted work.
+  if sandboxCfg.dontInstall:
+    try:
+      for dep in collectDynamicSandboxDeps(pkgName,
+          proc(pkg: string): runFile = sandboxRepoRunfile(pkg, targetArch,
+              recipes)):
+        candidates.add(dep)
+    except CatchableError:
+      debug "sandbox: could not resolve the declared dependencies of " & pkgName
+
+  candidates.keepItIf(dependencyName(it) notin excluded)
+
+  let plan = planSandboxArchiveDeps(candidates, installedVersion,
+      recipeVersion, localArchive, fetchArchive, includeStaleInstalled)
+
+  # The installed closure is already in the sandbox by the time this runs, so
+  # read the superseded files from the build root first: switching back and
+  # forth between the two databases for every package is wasteful.
+  var staleFiles = initTable[string, seq[string]]()
+  for dep in plan:
+    if packageExists(dep.package, root):
+      staleFiles[dep.package] = getListFiles(dep.package, root)
+
+  return applySandboxArchiveDeps(plan, kpkgOverlayPath & "/upperDir", kTarget,
+      targetArch, findPkgRepo,
+      proc(pkg: string): seq[string] = staleFiles.getOrDefault(pkg, @[]))
+
 proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
                             sandboxCfg: SandboxConfig,
                             builderProc: BuilderProc,
@@ -108,7 +325,8 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
     if targetPackages.len > 0:
       # Resolve runtime dependencies as well: installPkg only extracts a cached
       # archive and neither downloads it nor installs its dependency closure.
-      let variantDeps = dephandler(targetPackages, root = kpkgEnvPath)
+      let variantDeps = dephandler(targetPackages, root = kpkgEnvPath,
+              targetArch = archNameFromTarget(sandboxCfg.sandboxTarget))
       let missingVariantDeps = variantDeps.filterIt(
           not isEmptyOrWhitespace(it) and not packageExists(it, kpkgEnvPath))
       if missingVariantDeps.len > 0:
@@ -136,7 +354,8 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
                 package: package, root: kpkgEnvPath, isUpgrade: false,
                 kTarget: sandboxCfg.sandboxTarget, manualInstallList: @[],
                 disablePkgInfo: false, ignorePostInstall: true,
-                deferPostInstall: sandboxCfg.deferPostInstall)),
+                deferPostInstall: sandboxCfg.deferPostInstall,
+                targetArch: archNameFromTarget(sandboxCfg.sandboxTarget))),
             proc(phase: ProvisionPhase, pending, completed: seq[string]) =
               markEnvProvisioning(kpkgEnvPath, phase, pending, completed))
         except CatchableError:
@@ -162,7 +381,7 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
   let sandboxDeps = getSandboxDepsFromGraph(pkgTmp.name, depGraph,
           sandboxCfg.bootstrap, sandboxCfg.fullRootPath,
           sandboxCfg.forceInstallAll, sandboxCfg.isInstallDir,
-          sandboxCfg.ignoreInit)
+          sandboxCfg.ignoreInit, archNameFromTarget(sandboxCfg.sandboxTarget))
 
   debug "sandboxDeps for " & pkgTmp.name & " = \"" & sandboxDeps.join(" ") & "\""
   var allInstalledDeps: seq[string]
@@ -199,9 +418,17 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
           kTarget: sandboxKTarget,
           manualInstallList: @[],
           disablePkgInfo: true,
-          deferPostInstall: sandboxCfg.deferPostInstall
+          deferPostInstall: sandboxCfg.deferPostInstall,
+          targetArch: archNameFromTarget(sandboxCfg.sandboxTarget)
         )
         installPkgProc(installCfg)
+
+      # Target-arch dependencies built earlier in this run are installed
+      # nowhere yet, so complete the sandbox from their local archives.
+      discard installSandboxArchiveDeps(pkgTmp.name, sandboxDeps, sandboxCfg,
+          sandboxKTarget, includeStaleInstalled = false,
+          skip = sandboxCfg.rebuiltConsumers &
+              @[sandboxCfg.sonameChangedPackage])
     else:
       # Resolve all direct roots first, then copy their union closure once.
       var installRoots = sandboxDeps
@@ -225,6 +452,14 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
       allInstalledDeps = installFromRoot(installRoots, sandboxCfg.root,
               kpkgOverlayPath & "/upperDir", ignorePostInstall = true)
 
+      # The root copy freezes a dependency at whatever version the root has and
+      # cannot provide one that is installed nowhere. Replace those from their
+      # archives so the sandbox matches the recipes the build is made against.
+      allInstalledDeps = allInstalledDeps & installSandboxArchiveDeps(
+              pkgTmp.name, allInstalledDeps, sandboxCfg, sandboxKTarget,
+              skip = sandboxCfg.rebuiltConsumers &
+                  @[sandboxCfg.sonameChangedPackage])
+
       # Install the package with changed SONAME into the env so consumers
       # build against the new library version. The env is the overlay lower
       # dir — installing there replaces the old library entirely, making
@@ -236,7 +471,8 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
                 sandboxCfg.sonameChangedPackage, kpkgEnvPath,
                 kTarget = sandboxKTarget, manualInstallList = @[],
                 ignorePostInstall = true,
-                deferPostInstall = sandboxCfg.deferPostInstall)
+                deferPostInstall = sandboxCfg.deferPostInstall,
+                targetArch = archNameFromTarget(sandboxCfg.sandboxTarget))
       # Install rebuilt consumers to upperDir so subsequent builds get updated libs/binaries
       for r in sandboxCfg.rebuiltConsumers:
         if r != pkgName:
@@ -250,7 +486,8 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
             manualInstallList: @[],
             disablePkgInfo: true,
             ignorePostInstall: true,
-            deferPostInstall: sandboxCfg.deferPostInstall
+            deferPostInstall: sandboxCfg.deferPostInstall,
+            targetArch: archNameFromTarget(sandboxCfg.sandboxTarget)
           ))
 
     # Mount the overlayfs after dependencies are installed.
@@ -374,7 +611,8 @@ proc buildPackageInSandboxImpl(pkgName: string, depGraph: dependencyGraph,
             manualInstallList = @[], kTarget = sandboxKTarget,
             ignorePostInstall = true,
             deferPostInstall = sandboxCfg.deferPostInstall,
-            tarballPath = archivePath)
+            tarballPath = archivePath,
+            targetArch = archNameFromTarget(sandboxCfg.sandboxTarget))
 
   if overlayMounted:
     let cleanupResult = umountOverlay(silentMode = true)
@@ -438,8 +676,10 @@ proc buildAllPackagesInSandbox*(deps: var seq[string], depGraph: dependencyGraph
         # populates the local archive cache that builderImpl() consults, so a
         # hit skips the source build entirely; a miss falls through unchanged.
         try:
-          let rf = parseRunfile(findPkgRepo(pkg) & "/" & pkg)
-          discard seedBinaryArchive(rf, sandboxKTarget)
+          let rf = parseRunfile(findPkgRepo(pkg) & "/" & pkg,
+              arch = archNameFromTarget(sandboxCfg.sandboxTarget))
+          discard seedBinaryArchive(rf, sandboxKTarget,
+              archNameFromTarget(sandboxCfg.sandboxTarget))
         except CatchableError:
           debug "binCache: could not seed binary for " & pkg & ": " &
               getCurrentExceptionMsg()
@@ -510,6 +750,7 @@ proc buildAllPackagesInSandbox*(deps: var seq[string], depGraph: dependencyGraph
     installPkg(findPkgRepo(src), src, sandboxCfg.fullRootPath,
             manualInstallList = @[], kTarget = sandboxKTarget,
             isUpgrade = true, ignorePostInstall = true,
-            deferPostInstall = sandboxCfg.deferPostInstall)
+            deferPostInstall = sandboxCfg.deferPostInstall,
+            targetArch = archNameFromTarget(sandboxCfg.sandboxTarget))
 
   return 0

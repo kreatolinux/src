@@ -105,6 +105,13 @@ dispatchMultiGen(["history", cmdName = "kpkg history"],
     mergeNames = @["kpkg", "history", "rollback"],
     help = {"id": "Transaction boundary ID", "root": "Installation root",
       "yes": "Restore without confirmation",
+      "color": "Use terminal colors (respects NO_COLOR)"}],
+  [historyPrune, cmdName = "prune", dispatchName = "dispatchHistoryPrune",
+    mergeNames = @["kpkg", "history", "prune"],
+    help = {"keep": "Number of newest transactions to keep (-1: no limit)",
+      "olderThan": "Prune transactions older than DAYS (-1: no limit)",
+      "dryRun": "Show what would be removed without changing anything",
+      "root": "Installation root", "yes": "Prune without confirmation",
       "color": "Use terminal colors (respects NO_COLOR)"}])
 
 dispatchMulti(
@@ -124,7 +131,8 @@ dispatchMulti(
     "bootstrap": "Perform bootstrap build",
     "bootstrapRootfs": "Build target rootfs packages in a native sandbox, then recreate the target sandbox",
     "noSandbox": "Build directly in root without the bwrap/overlay sandbox (for chroot/seed builds)",
-    "binCache": "Use published binaries from the binary repositories for dependencies when an exact version match exists, building only the rest from source"
+    "binCache": "Use published binaries from the binary repositories for dependencies when an exact version match exists, building only the rest from source",
+    "exclude": "Packages not to rebuild as dependents (comma-separated patterns)"
   },
     suppress = @["isUpgrade", "sandboxTarget"] # Internal build plumbing
   ],
@@ -244,10 +252,12 @@ Commands:
   info      Show a transaction's action, packages, and state
   undo      Revert the selected transaction and everything after it
   rollback  Revert everything after the selected transaction; keep it
+  prune     Delete old transactions and their rollback backups
 
 Run kpkg history <command> --help for arguments and options.
 """,
-    stopWords = @["list", "info", "undo", "rollback", "status", "recover"]
+    stopWords = @["list", "info", "undo", "rollback", "status", "recover",
+      "prune"]
   ],
   [
   stale, help = {}

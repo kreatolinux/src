@@ -126,7 +126,9 @@ name: "failing-package"
 version: "1"
 release: "1"
 
-build { macro unsupported }
+build {
+  macro unsupported
+}
 """)
 
     let runfile = parseRun3(telemetryTestDir)
@@ -231,6 +233,70 @@ suite "run3 builtins":
 
     removeFile(ctx.currentDir / testFile)
 
+  test "write hook confines absolute host paths to allowed roots":
+    let ctx = initRun3Context()
+    ctx.silent = true
+    ctx.passthrough = true
+    let outside = getTempDir() / ("kpkg-run3-escape-" & $getCurrentProcessId())
+    writeFile(outside, "keep")
+    defer: removeFile(outside)
+    check ctx.builtinWrite(outside, "host escape") != 0
+    check readFile(outside) == "keep"
+
+  test "write hook maps absolute sandbox paths into sandboxPath":
+    let sandboxRoot = getTempDir() / ("kpkg-run3-sandbox-" & $getCurrentProcessId())
+    createDir(sandboxRoot / "etc")
+    defer: removeDir(sandboxRoot)
+    let ctx = initRun3Context()
+    ctx.silent = true
+    ctx.passthrough = false
+    ctx.sandboxPath = sandboxRoot
+    check ctx.builtinWrite("/etc/kpkg-run3-mapped", "sandbox") == 0
+    check readFile(sandboxRoot / "etc/kpkg-run3-mapped") == "sandbox"
+    check not fileExists("/etc/kpkg-run3-mapped")
+
+  test "configured hook root maps absolute paths into the target root":
+    let hostRoot = getTempDir() / ("kpkg-run3-hookroot-" & $getCurrentProcessId())
+    createDir(hostRoot / "bin")
+    createDir(hostRoot / "tmp")
+    createSymlink("/bin/sh", hostRoot / "bin/sh")
+    let outside = "/tmp/kpkg-run3-host-pwn-" & $getCurrentProcessId()
+    writeFile(outside, "keep")
+    defer:
+      removeFile(outside)
+      removeDir(hostRoot)
+    let ctx = initRun3Context()
+    ctx.silent = true
+    configureHookRoot(ctx, hostRoot)
+    check not ctx.passthrough
+    check ctx.buildRoot == "/"
+    check ctx.builtinWrite(outside, "pwn") == 0
+    check readFile(outside) == "keep"
+    check readFile(hostRoot / outside.strip(leading = true, chars = {'/'})) == "pwn"
+
+  test "write/append in a run3 stage keep multi-line content (regression)":
+    # Triple-quoted write bodies must keep their newlines: writing them as one
+    # line with literal backslash-n sequences corrupts the file.
+    let dir = getTempDir() / "test-run3-write-" & $getCurrentProcessId()
+    createDir(dir / "etc/polkit-1/rules.d")
+    defer: removeDir(dir)
+    let tq = "\"\"\""
+    writeFile(dir / "run3", "name: \"t\"\nversion: \"1\"\nrelease: \"1\"\n\n" &
+      "package {\n" &
+      " write \"$ROOT/etc/polkit-1/rules.d/40-wheel.rules\" " & tq & "\n" &
+      "polkit.addAdminRule(function(action, subject) {\n" &
+      " return [\"unix-group:wheel\"];\n" &
+      "});\n" & tq & "\n" &
+      " append \"$ROOT/etc/polkit-1/rules.d/40-wheel.rules\" \"// $name\\n\"\n" &
+      "}\n")
+    let rf = parseRun3(dir)
+    check rf.executeFunction("package", destDir = dir, buildRoot = dir) == 0
+    check readFile(dir / "etc/polkit-1/rules.d/40-wheel.rules") ==
+      "polkit.addAdminRule(function(action, subject) {\n" &
+      " return [\"unix-group:wheel\"];\n" &
+      "});\n" &
+      "// t\n"
+
 suite "run3 macros":
   test "macro argument parsing - internal args only":
     let ctx = initRun3Context()
@@ -290,6 +356,190 @@ suite "run3 macros":
     check args.buildSystem == bsMeson
     check args.sourceDir == ".."
     check "-Dfoo=bar" in args.passthroughArgs
+
+suite "run3 macro hook: arguments are resolved in kongue context":
+  ## `macro build --libdir=/usr/lib -Dadmin_group=wheel ${extraArgs}`
+  ## (accountsservice) must not hand `-Dadmin_group=wheel${extraArgs}` to the
+  ## macro, which the shell would expand to `-Dadmin_group=wheel-Delogind=true`.
+  ## Each argument is resolved as Kongue text, so a reference becomes the value
+  ## it holds and an undefined name disappears instead of reaching the build
+  ## system as literal `${name}` (polkit).
+
+  proc hookCtx(): Run3Context =
+    result = initRun3Context()
+    result.silent = true
+
+  var seenArgs: seq[seq[string]] = @[]
+  proc recordMacro(ctx: ExecutionContext, name: string,
+                   args: seq[string]): int {.nimcall.} =
+    ## Macro hook that records the resolved argument list instead of building.
+    seenArgs.add(resolveMacroArgs(ctx, args))
+    return 0
+
+  var seenCommands: seq[string] = @[]
+  proc recordExec2(ctx: ExecutionContext, command: string,
+                   silent: bool): tuple[output: string, exitCode: int] {.nimcall.} =
+    ## Exec hook that records the command line instead of running it.
+    seenCommands.add(command)
+    return ("", 0)
+
+  proc capturedMacroArgs(script, stage: string,
+                         setup: proc(ctx: Run3Context)): seq[seq[string]] =
+    ## Run `stage` and return the argument list of every macro statement.
+    var p = initParser(tokenize(script))
+    let parsed = p.parse()
+    let ctx = hookCtx()
+    if setup != nil: setup(ctx)
+    seenArgs = @[]
+    ctx.macroHook = recordMacro
+    # Conditions use `${exec(...)}`, which would otherwise reach kpkg's sandbox
+    # runner; record instead of running.
+    seenCommands = @[]
+    ctx.execHook = recordExec2
+    ctx.loadVariablesFromParsed(parsed)
+    ctx.loadAllFunctions(parsed)
+    check ctx.executeFunctionByName(parsed, stage) == 0
+    seenArgs
+
+  test "a defined variable becomes the flags it holds":
+    let script = """
+name: "pkg"
+build {
+  local extraArgs = "-Delogind=true -Dsystemdsystemunitdir=no"
+  macro build --libdir=/usr/lib -Dadmin_group=wheel ${extraArgs}
+}
+"""
+    let seen = capturedMacroArgs(script, "build", nil)
+    check seen.len == 1
+    check seen[0] == @["--libdir=/usr/lib", "-Dadmin_group=wheel",
+                       "-Delogind=true -Dsystemdsystemunitdir=no"]
+
+  test "an undefined variable leaves no argument behind (polkit)":
+    # polkit sets extraArgs only when systemctl exists; its `if` is false on
+    # this system, so `${extraArgs}` must vanish rather than stay literal.
+    let script = """
+name: "polkit"
+build {
+  if ${exec("command -v definitely-not-installed-xyz")}.exit() == 0 {
+    local extraArgs = "-Dsession_tracking=libsystemd-login"
+  }
+  macro build --libdir=/usr/lib ${extraArgs}
+}
+"""
+    let seen = capturedMacroArgs(script, "build", nil)
+    check seen.len == 1
+    check seen[0] == @["--libdir=/usr/lib"]
+
+  test "a variable set in an earlier branch survives (libxcrypt)":
+    let script = """
+name: "libxcrypt"
+func common_build {
+  local prefix = "/usr"
+  if "$1" != "${exec("uname -m").output()}-linux-gnu" {
+    local prefix = "$prefix/$1"
+    local extraArgs = "--target=$1 --host=$1"
+  }
+  macro build $extraArgs --enable-obsolete-api=yes --prefix=$prefix
+}
+build {
+  common_build "aarch64-linux-gnu"
+}
+"""
+    let seen = capturedMacroArgs(script, "build", nil)
+    check seen.len == 1
+    check seen[0] == @["--target=aarch64-linux-gnu --host=aarch64-linux-gnu",
+                       "--enable-obsolete-api=yes", "--prefix=/usr/aarch64-linux-gnu"]
+
+  test "kpkg variables resolve in macro arguments":
+    let script = """
+name: "libatasmart"
+build {
+  macro build --configure --build=$KPKG_TARGET
+}
+"""
+    let seen = capturedMacroArgs(script, "build", proc(ctx: Run3Context) =
+      ctx.envVars["KPKG_TARGET"] = "aarch64-linux-gnu")
+    check seen.len == 1
+    check seen[0] == @["--configure", "--build=aarch64-linux-gnu"]
+
+  test "the resolved arguments reach the build command":
+    let script = """
+name: "pkg"
+build {
+  local extraArgs = "-Delogind=true"
+  macro build --meson --libdir=/usr/lib ${extraArgs}
+}
+"""
+    var p = initParser(tokenize(script))
+    let parsed = p.parse()
+    let ctx = hookCtx()
+    seenCommands = @[]
+    ctx.execHook = recordExec2
+    ctx.loadVariablesFromParsed(parsed)
+    ctx.loadAllFunctions(parsed)
+    check ctx.executeFunctionByName(parsed, "build") == 0
+    check seenCommands.len == 2
+    check "meson setup build --prefix=/usr --default-library=both " &
+      "--libdir=/usr/lib -Delogind=true" in seenCommands[0]
+    check "meson compile -C build" in seenCommands[1]
+
+suite "run3 exec: shell variables are left for the shell":
+  ## kongue must leave shell variables in `exec` alone: resolving every $NAME
+  ## (unknown names to "") turns `sh -c 'X=1 && echo "$X"'` into `echo ""`,
+  ## loses the loop variable in `for f in ...; do ... $f`, and eats awk's `$1`.
+
+  var lastCommand = ""
+  proc recordExec(ctx: ExecutionContext, command: string,
+                  silent: bool): tuple[output: string, exitCode: int] {.nimcall.} =
+    lastCommand = command
+    return ("", 0)
+
+  proc execCommand(script: string): string =
+    var p = initParser(tokenize(script))
+    let parsed = p.parse()
+    let ctx = initRun3Context()
+    ctx.silent = true
+    lastCommand = ""
+    ctx.execHook = recordExec
+    ctx.loadVariablesFromParsed(parsed)
+    ctx.loadAllFunctions(parsed)
+    check ctx.executeFunctionByName(parsed, "build") == 0
+    lastCommand
+
+  test "a shell variable assigned in the same command survives":
+    let cmd = execCommand("name: \"p\"\nbuild {\n  exec \"sh -c 'X=1 && echo \\\"$X\\\"'\"\n}\n")
+    check "sh -c 'X=1 && echo \"$X\"'" in cmd
+
+  test "a shell loop variable survives":
+    let cmd = execCommand("name: \"p\"\nbuild {\n  exec \"for f in a b; do echo $f; done\"\n}\n")
+    check "for f in a b; do echo $f; done" in cmd
+
+  test "awk's positional parameter survives":
+    let cmd = execCommand("name: \"p\"\nbuild {\n  exec \"awk '{print $1}' file\"\n}\n")
+    check "awk '{print $1}' file" in cmd
+
+  test "the gptfdisk CXXFLAGS reference reaches the shell":
+    let cmd = execCommand("name: \"p\"\nbuild {\n" &
+      "  exec \"make CXXFLAGS=\\\"${CXXFLAGS} -D_FILE_OFFSET_BITS=64\\\"\"\n}\n")
+    check "make CXXFLAGS=\"${CXXFLAGS} -D_FILE_OFFSET_BITS=64\"" in cmd
+
+  test "recipe and kpkg variables still resolve":
+    var p = initParser(tokenize("name: \"pkg\"\nversion: \"1.2\"\nbuild {\n" &
+      "  local dest = \"$ROOT/usr/bin\"\n" &
+      "  exec \"install -Dm755 x $dest/$version/thing $DESTDIR\"\n}\n"))
+    let parsed = p.parse()
+    let ctx = initRun3Context(destDir = "/DEST", buildRoot = "/ROOT")
+    ctx.silent = true
+    lastCommand = ""
+    ctx.execHook = recordExec
+    ctx.loadVariablesFromParsed(parsed)
+    ctx.loadAllFunctions(parsed)
+    check ctx.executeFunctionByName(parsed, "build") == 0
+    check "install -Dm755 x /ROOT/usr/bin/1.2/thing /DEST" in lastCommand
+
+  test "an escaped dollar reaches the shell as a literal":
+    let cmd = execCommand("name: \"p\"\nbuild {\n  exec \"echo \\$EXAMPLE\"\n}\n")
+    check "echo \\$EXAMPLE" in cmd
 
 suite "run3 variable operations":
   var testDir: string
@@ -351,7 +601,7 @@ suite "run3 exec manipulation":
     ctx.silent = true
     ctx.passthrough = true
 
-    let output = ctx.resolveVariables("${exec(\"echo ' test '\").strip()}")
+    let output = ctx.resolveVariables("${exec(\"echo ' test '\").output().strip()}")
     check output == "test"
 
 suite "run3 conditions":
@@ -615,3 +865,75 @@ suite "run3 for loop":
         collected.add(item)
 
     check collected == @["apple", "banana", "cherry"]
+
+suite "run3 package metadata: the \\$ escape never reaches a package":
+  ## The lexer stores a ``\\$`` written in a recipe string as kongue's
+  ## escapedDollar marker (0x01) and ``resolveVariables`` turns it back into
+  ## ``$``. The header accessors (``getVariable``/``getListVariable``)
+  ## substitute with ``substituteVariablesWithTable``, which never calls
+  ## ``resolveVariables``, so the marker must not survive into package
+  ## metadata: a ``description: "costs \\$5"`` or an escaped ``$`` in a source
+  ## URL would otherwise hold a literal 0x01 byte.
+  proc leakDir(name: string): string =
+    result = getTempDir() / ("test-run3-escape-" & name & "-" &
+      $getCurrentProcessId())
+    removeDir(result)
+    createDir(result)
+
+  test "a literal dollar in the description is a dollar":
+    let dir = leakDir("desc")
+    defer: removeDir(dir)
+    writeFile(dir / "run3", "name: \"esc\"\nversion: \"1.0\"\n" &
+      "release: \"1\"\ndescription: \"costs \\$5 for \\$name\"\n\n" &
+      "build {\n  exec \"true\"\n}\n")
+    let rf = parseRun3(dir)
+    check rf.getDescription() == "costs $5 for $name"
+
+  test "a literal dollar in a source URL is a dollar":
+    let dir = leakDir("src")
+    defer: removeDir(dir)
+    writeFile(dir / "run3", "name: \"esc\"\nversion: \"2.1\"\nrelease: \"1\"\n" &
+      "sources:\n - \"https://example.org/${version}-\\$literal.tar.xz\"\n\n" &
+      "build {\n  exec \"true\"\n}\n")
+    let rf = parseRun3(dir)
+    # ${version} still interpolates; only the escaped dollar is literal.
+    check rf.getSources() == @["https://example.org/2.1-$literal.tar.xz"]
+
+  test "the escape marker never reaches the autoupdater or the raw accessors":
+    # getSourcesRaw/getSourcesWithVersion feed krep's autoupdater, and
+    # getAllVariables feeds runparser's optdepends. They bypass
+    # substituteVariables, so they must restore \$ themselves: a 0x01 byte
+    # breaks a download URL.
+    let dir = getTempDir() / ("test-run3-escape-raw-" & $getCurrentProcessId())
+    removeDir(dir)
+    createDir(dir)
+    defer: removeDir(dir)
+    writeFile(dir / "run3", "name: \"esc\"\nversion: \"1.0\"\nrelease: \"1\"\n" &
+      "sources:\n - \"https://example.org/\\$literal-${version}.tar.xz\"\n\n" &
+      "build {\n  exec \"true\"\n}\n")
+    let rf = parseRun3(dir)
+    for value in rf.getSourcesRaw():
+      check escapedDollar notin value
+      check value == "https://example.org/$literal-${version}.tar.xz"
+    for value in rf.getSourcesWithVersion("2.0"):
+      check escapedDollar notin value
+      check value == "https://example.org/$literal-2.0.tar.xz"
+    for key, value in rf.getAllVariables():
+      if value.kind == vvkString:
+        check escapedDollar notin value.strVal
+      elif value.kind == vvkList:
+        for item in value.listVal:
+          check escapedDollar notin item
+
+  test "no metadata field ever contains the escape marker":
+    let dir = leakDir("all")
+    defer: removeDir(dir)
+    writeFile(dir / "run3", "name: \"esc\"\nversion: \"1\"\nrelease: \"1\"\n" &
+      "description: \"a \\$b\"\nsources:\n - \"https://e.org/\\$x\"\n\n" &
+      "build {\n  exec \"true\"\n}\n")
+    let rf = parseRun3(dir)
+    for value in [rf.getName(), rf.getVersion(), rf.getRelease(),
+                  rf.getDescription()]:
+      check escapedDollar notin value
+    for value in rf.getSources():
+      check escapedDollar notin value

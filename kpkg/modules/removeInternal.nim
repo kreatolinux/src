@@ -2,6 +2,8 @@ import lockfile
 import transactions/barrier
 import os
 import sqlite
+import fileowners
+import std/sets
 import ../../common/logging
 import strutils
 import sequtils
@@ -105,23 +107,39 @@ proc removeInternal*(package: string, root = "",
   let listFiles = getListFiles(actualPackage, root)
   debug "removeInternal: getListFiles returned " & $listFiles.len & " files"
 
-  for line in listFiles:
-    if not removeConfigs and not noRunfile:
-      if not (line in pkg.backup.split("!!k!!")):
-        discard tryRemoveFileCustom(root&"/"&line)
-    else:
-      discard tryRemoveFileCustom(root&"/"&line)
-  debug "files removed"
-
-  # Double check so every empty dir gets removed
-  for line in listFiles:
-    if isEmptyOrWhitespace(toSeq(walkDir(root&"/"&line)).join("")) and
-        dirExists(root&"/"&line):
-      if symlinkExists(root&"/"&line):
-        removeFile(root&"/"&line)
+  # A path may reach a file another package owns under a different spelling
+  # (bin/passwd vs usr/bin/passwd). Leave those in place.
+  var protectedPaths = initHashSet[string]()
+  # Keep the ownership lock through the database delete: releasing it between
+  # file removal and rmPackage lets a concurrent installer observe a mixed
+  # owner index and restore files this removal has already deleted.
+  withOwnershipLock:
+    let ownerIndex = loadOwnerIndex(root)
+    let aliasLinks = dirAliases(root)
+    for line in listFiles:
+      if removalProtected(root, actualPackage, line, ownerIndex, aliasLinks):
+        debug "keeping '" & line & "': owned by another package"
+        protectedPaths.incl(line)
+        continue
+      if not removeConfigs and not noRunfile:
+        if not (line in pkg.backup.split("!!k!!")):
+          discard tryRemoveFileCustom(root&"/"&line)
       else:
-        removeDir(root&"/"&line)
-  debug "dirs removed"
+        discard tryRemoveFileCustom(root&"/"&line)
+    debug "files removed"
+
+    # Double check so every empty dir gets removed
+    for line in listFiles:
+      if line in protectedPaths:
+        continue
+      if isEmptyOrWhitespace(toSeq(walkDir(root&"/"&line)).join("")) and
+          dirExists(root&"/"&line):
+        if symlinkExists(root&"/"&line):
+          removeFile(root&"/"&line)
+        else:
+          removeDir(root&"/"&line)
+    rmPackage(actualPackage, root)
+  debug "dirs removed and database updated"
 
   if not ignoreReplaces and not noRunfile:
     for i in pkg.replaces.split("!!k!!"):
@@ -130,7 +148,6 @@ proc removeInternal*(package: string, root = "",
           historyTx.recordTreeDeleted(installedDir & "/" & i)
         removeFile(installedDir&"/"&i)
 
-  rmPackage(actualPackage, root)
 
   if runPostRemove:
     var run3Path = installedDir&"/"&actualPackage&"/run3"
@@ -154,19 +171,31 @@ proc removeInternal*(package: string, root = "",
                 buildRoot = root)
         ctx.builtinEnv("ROOT", root)
         ctx.builtinEnv("DESTDIR", root)
-        ctx.passthrough = true
+        # A foreign root without /bin/sh cannot run its own hooks. Running
+        # them on the host would change the wrong system, so skip them.
+        let targetRoot = if root.len == 0: "/" else: root
+        var foreignHost = false
+        try: foreignHost = expandFilename(targetRoot) != "/"
+        except OSError: foreignHost = false
+        if foreignHost and not (fileExists(targetRoot & "/bin/sh") or
+            symlinkExists(targetRoot & "/bin/sh")):
+          warn "skipping postremove of " & actualPackage &
+              ": target root has no shell"
+        else:
+          ctx.passthrough = true
+          configureHookRoot(ctx, root)
 
-        var postremoveFunc = ""
-        if parsedPkg.run3Data.parsed.hasFunction("postremove_"&replace(
-            actualPackage, '-', '_')):
-          postremoveFunc = "postremove_"&replace(actualPackage, '-', '_')
-        elif parsedPkg.run3Data.parsed.hasFunction("postremove"):
-          postremoveFunc = "postremove"
+          var postremoveFunc = ""
+          if parsedPkg.run3Data.parsed.hasFunction("postremove_"&replace(
+              actualPackage, '-', '_')):
+            postremoveFunc = "postremove_"&replace(actualPackage, '-', '_')
+          elif parsedPkg.run3Data.parsed.hasFunction("postremove"):
+            postremoveFunc = "postremove"
 
-        if postremoveFunc != "":
-          if executeRun3Stage(ctx, parsedPkg.run3Data.parsed,
-              postremoveFunc) != 0:
-            fatal "postremove failed"
+          if postremoveFunc != "":
+            if executeRun3Stage(ctx, parsedPkg.run3Data.parsed,
+                postremoveFunc) != 0:
+              fatal "postremove failed"
       except:
         warn "Failed to execute Run3 postremove: " & getCurrentExceptionMsg()
 

@@ -13,7 +13,9 @@ type
 
   ShutdownTrigger* = enum
     stPoweroffCommand, stRebootCommand, stHaltCommand,
-    stSigPower, stSigTerm, stSigInt
+    stSigPower, stSigTerm, stSigInt,
+    stSigHalt,               ## SIGUSR1, busybox init's halt convention.
+    stSigPoweroff            ## SIGUSR2, busybox init's poweroff convention.
 
   FinalAction* = enum
     faNone, faPowerOff, faReboot, faHalt, faExit
@@ -86,9 +88,9 @@ proc actionForTrigger*(mode: ShutdownMode; trigger: ShutdownTrigger): FinalActio
     if trigger == stSigTerm: faExit else: faNone
   of smSystem:
     case trigger
-    of stPoweroffCommand, stSigPower, stSigTerm: faPowerOff
+    of stPoweroffCommand, stSigPower, stSigTerm, stSigPoweroff: faPowerOff
     of stRebootCommand, stSigInt: faReboot
-    of stHaltCommand: faHalt
+    of stHaltCommand, stSigHalt: faHalt
 
 proc trigger*(state: var ShutdownState; cause: ShutdownTrigger;
               logIgnored: TriggerLogProc = nil): TriggerResult =

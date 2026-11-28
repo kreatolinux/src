@@ -18,8 +18,12 @@ suite "ordered shutdown planner":
     check systemState.requestAllowed("cores status")
     for (trigger, action) in [(stPoweroffCommand, faPowerOff), (stSigPower, faPowerOff),
                               (stSigTerm, faPowerOff), (stRebootCommand, faReboot),
-                              (stHaltCommand, faHalt)]:
+                              (stHaltCommand, faHalt), (stSigHalt, faHalt),
+                              (stSigPoweroff, faPowerOff)]:
       check actionForTrigger(smSystem, trigger) == action
+    # The busybox-init signals are not user-daemon triggers.
+    check actionForTrigger(smUser, stSigHalt) == faNone
+    check actionForTrigger(smUser, stSigPoweroff) == faNone
 
     var userState = initShutdownState(smUser)
     check userState.trigger(stSigInt) == trUnsupported
@@ -255,6 +259,28 @@ suite "Linux shutdown effects":
     check trigger == stRebootCommand
     check not takeShutdownTrigger(smSystem, trigger)
     expect ValueError: discard powerTrigger("suspend")
+
+  test "busybox init's signals trigger halt and power off":
+    let fd = installShutdownTriggers(smSystem)
+    var pfd = TPollfd(fd: fd, events: POLLIN)
+    check posix.kill(getpid(), SIGUSR1) == 0
+    check poll(addr pfd, 1, 2000) == 1
+    var trigger: ShutdownTrigger
+    check takeShutdownTrigger(smSystem, trigger)
+    check trigger == stSigHalt
+    check actionForTrigger(smSystem, trigger) == faHalt
+    check posix.kill(getpid(), SIGUSR2) == 0
+    check poll(addr pfd, 1, 2000) == 1
+    check takeShutdownTrigger(smSystem, trigger)
+    check trigger == stSigPoweroff
+    check actionForTrigger(smSystem, trigger) == faPowerOff
+    # SIGTERM keeps its revision 10 meaning.
+    check posix.kill(getpid(), SIGTERM) == 0
+    check poll(addr pfd, 1, 2000) == 1
+    check takeShutdownTrigger(smSystem, trigger)
+    check trigger == stSigTerm
+    check actionForTrigger(smSystem, trigger) == faPowerOff
+    check not takeShutdownTrigger(smSystem, trigger)
 
   test "the production clock is monotonic and Ctrl-Alt-Del control is Linux-only":
     when defined(linux):

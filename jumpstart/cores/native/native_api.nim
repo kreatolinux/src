@@ -18,6 +18,10 @@ type
       ## Any other native operation; raises CoreError with the §18 code.
     units*: proc(): seq[UnitSnapshot] {.closure.}
       ## Active native units, for the busy check (§20.4).
+    tick*: proc(): int {.closure.}
+      ## Run due automatic restarts and return the milliseconds until the next
+      ## one (-1 when none). The event loop calls it once per turn, before it
+      ## polls, and skips it while shutting down.
 
 proc available*(callbacks: ServiceHandlerCallbacks): bool =
   not callbacks.load.isNil and not callbacks.resolve.isNil and

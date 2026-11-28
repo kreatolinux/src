@@ -1,0 +1,102 @@
+# GNOME live image profile: a live rootfs that boots standalone, with a GNOME
+# desktop session on top.
+#
+# Kernel and firmware are explicit: `krep disk` needs /boot/vmlinuz-<version>
+# and /usr/lib/modules/<version> and generates the initramfs with booster, so
+# linux, linux-firmware and the module/filesystem tooling (kmod, e2fsprogs,
+# util-linux) are listed directly.
+#
+# The desktop stack is explicit too: the `gnome` group package pulls in neither
+# the display manager nor the session plumbing. GDM needs elogind (seats and
+# sessions), dbus and eudev (system bus, devices), polkit/accountsservice/upower
+# (privilege, accounts, power), mesa with xorg-server/xwayland (graphics),
+# NetworkManager, pipewire/wireplumber (audio), and the portal, MIME,
+# desktop-entry and shell utilities a GNOME session expects.
+#
+# `init: jumpstart` pulls in the jumpstart daemon only. The desktop services are
+# systemd units run by the systemd compatibility core, so jumpstart-systemd-core
+# is listed as well: it installs the core and enables it.
+#
+# Live-medium policy is a package, not an ISO overlay: kreato-live-essentials
+# ships the live user, the published passwords, the host name, the per-boot
+# machine ID and the sshd rule, and enables its units for both cores (the native
+# unit steps aside when the systemd core is enabled).
+
+schema_version: "1"
+build_directory: "/out"
+package_mode: "binary"
+use_overlay: "true"
+
+arch: "x86_64"
+os: "linux"
+libc: "glibc"
+compiler: "no"
+coreutils: "busybox"
+init: "jumpstart"
+tls_library: "openssl"
+
+# Live user "kreato" (password "kreato"), per-boot machine ID, host name
+# kreato-live, live sshd policy, and no fstab mount for the squashfs root.
+extra_packages:
+  - "kreato-live-essentials"
+  - "jumpstart-systemd-core"
+  # Service units (dbus, elogind, udev, polkit, gdm, NetworkManager, sshd,
+  # pipewire/wireplumber) for the systemd core, enabled by preset.
+  - "kreato-systemd-units"
+  - "linux"
+  - "linux-firmware"
+  - "kmod"
+  - "e2fsprogs"
+  - "util-linux"
+  - "gnome"
+  - "gdm"
+  - "elogind"
+  - "dbus"
+  - "eudev"
+  - "polkit"
+  - "accountsservice"
+  - "upower"
+  - "mesa"
+  - "xorg-server"
+  - "xwayland"
+  - "networkmanager"
+  - "pipewire"
+  - "wireplumber"
+  # Everyday apps: Files, Terminal, Settings, Text Editor, Tweaks.
+  - "gnome-terminal"
+  - "nautilus"
+  - "gnome-control-center"
+  - "gnome-text-editor"
+  - "gnome-tweaks"
+  - "gnome-backgrounds"
+  # Default wallpaper (desktop, dark style, lock screen) via a gsettings
+  # vendor override.
+  - "kreato-wallpapers"
+  # Default browser (and the dash favourites / MIME defaults that make it so).
+  - "vivaldi"
+  - "kreato-defaults"
+  # Fonts: Adwaita Sans/Mono are the GNOME 48+ interface defaults; DejaVu
+  # is the sans/serif/monospace fallback, Noto Color Emoji covers emoji.
+  - "adwaita-fonts"
+  - "dejavu-fonts"
+  - "noto-fonts-emoji"
+  # Compiled C.UTF-8/en_US.UTF-8: GDM sets LANG=C.UTF-8, and without a
+  # compiled locale gnome-terminal-server refuses to start.
+  - "glibc-locales"
+  # Image loading: librsvg ships the gdk-pixbuf SVG loader (icons), glycin
+  # the sandboxed loaders gnome-shell uses for the wallpaper.
+  - "librsvg"
+  - "glycin"
+  - "adwaita-icon-theme"
+  - "hicolor-icon-theme"
+  - "desktop-file-utils"
+  - "shared-mime-info"
+  - "xdg-desktop-portal-gnome"
+  - "xdg-desktop-portal-gtk"
+  - "xdg-utils"
+  # Well-known user directories (Documents, Downloads, ...) in the live
+  # user's empty home, created once per login by a user unit.
+  - "xdg-user-dirs"
+  - "openssh"
+  - "sudo"
+  - "bash"

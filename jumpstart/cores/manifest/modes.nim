@@ -28,6 +28,9 @@ type
     systemLogPath*: string
     systemSocketPath*: string
     lingerRoot*: string
+    userDefaultEnabledRoot*: string
+      ## Site default enabled cores of user daemons whose own enabled directory
+      ## is absent. Root-owned marker directory.
     userCoreRelative*: string
     userConfigRelative*: string
     userStateRelative*: string
@@ -45,6 +48,9 @@ type
     cgroupRoot*, logPath*, socketPath*, socketDir*: string
     lingerRoot*: string
       ## Empty in user mode: lingering is a system-mode feature (§7.2, §21.8).
+    userDefaultEnabledRoot*: string
+      ## User mode: the site default enabled set (see
+      ## lifecycle/state.readEnabledState). Empty in system mode.
     runtimeDir*: string
       ## User mode: the selected RUNTIME (§7.2). System mode: the system
       ## runtime root (/run/jumpstart).
@@ -60,6 +66,7 @@ proc defaultCorePathRoots*(): CorePathRoots =
     systemLogPath: "/var/log/jumpstart.log",
     systemSocketPath: "/run/jumpstart.sock",
     lingerRoot: "/etc/jumpstart/users/linger",
+    userDefaultEnabledRoot: "/etc/jumpstart/users/cores/enabled",
     userCoreRelative: ".local/lib/jumpstart/cores",
     userConfigRelative: ".config/jumpstart",
     userStateRelative: ".local/state/jumpstart",
@@ -164,6 +171,7 @@ proc pathsFor*(mode: CoreMode, uid: int, home: string = "",
     result.coreRoots = @[roots.systemCoreRoot, home / roots.userCoreRelative]
     result.configRoot = home / roots.userConfigRelative
     result.enabledRoot = result.configRoot / "cores" / "enabled"
+    result.userDefaultEnabledRoot = roots.userDefaultEnabledRoot
     result.stateLock = result.configRoot / "cores" / ".lock"
     result.stateRoot = home / roots.userStateRelative / "cores"
     result.runtimeRoot = runtime / "jumpstart" / "cores"

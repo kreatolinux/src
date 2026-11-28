@@ -12,11 +12,14 @@ proc rootfs*(buildType = "builder", arch = "amd64", useCacheIfPossible = true,
 proc iso*(rootfs: string, output: string, init = "/sbin/init", dataDir = "",
           grubConfig = "", kernelVersion = "", kernelImage = "", initramfs = "",
           workDir = "", imageSizeMiB = 0, clearRootPassword = false,
-          name = "", overwrite = false, initramfsGenerator = "dracut") =
+          name = "", overwrite = false, initramfsGenerator = "dracut",
+          trim = "none", firmware = "", squashfsCompression = "",
+          squashfsBlockSize = "", squashfsCompressionLevel = "") =
   ## Build a live ISO from a rootfs directory or archive, using its kernel.
   runIso(rootfs, output, init, dataDir, grubConfig, kernelVersion, kernelImage,
          initramfs, workDir, imageSizeMiB, clearRootPassword, name, overwrite,
-         initramfsGenerator)
+         initramfsGenerator, trim, firmware, squashfsCompression,
+         squashfsBlockSize, squashfsCompressionLevel)
 
 proc disk*(rootfs: string, output: string, init = "/sbin/init",
            kernelVersion = "", kernelImage = "", initramfs = "", workDir = "",

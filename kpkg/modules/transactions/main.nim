@@ -144,10 +144,26 @@ proc loadTransaction*(journalPath: string): Transaction =
     raise newException(IOError, "cannot open transaction journal " & journalPath)
   defer: journal.close()
 
+  # A torn final JSONL record is ignored by journalSummary(); loading must
+  # make the same choice instead of aborting recovery on a partial write.
+  let journalSize = getFileSize(journalPath)
+  var unterminatedTail = false
+  if journalSize > 0:
+    setFilePos(journal, journalSize - 1)
+    var lastByte: char
+    if journal.readBuffer(addr lastByte, 1) == 1 and lastByte != '\n':
+      unterminatedTail = true
+    setFilePos(journal, 0)
+
   var line: string
   var firstLine = true
+  var isV2 = false
   while journal.readLine(line):
     if isEmptyOrWhitespace(line):
+      continue
+    # Legacy v1 is a single whole-document journal and must stay fail-closed;
+    # only v2 JSONL may drop an uncommitted trailing fragment.
+    if isV2 and unterminatedTail and journal.getFilePos() == journalSize:
       continue
     let record = parseJson(line)
     if firstLine:
@@ -181,6 +197,7 @@ proc loadTransaction*(journalPath: string): Transaction =
           journalPath: journalPath, root: record["root"].getStr(),
           operations: @[], state: tsActive,
           historyPath: record.getOrDefault("historyPath").getStr())
+      isV2 = true
       continue
 
     case record.getOrDefault("record").getStr()
@@ -195,6 +212,136 @@ proc loadTransaction*(journalPath: string): Transaction =
     raise newException(ValueError, "empty transaction journal")
 
 proc hasHistoryRestore*(): bool
+
+type
+  JournalSummary* = object
+    ## Journal identity and state from its header and last state record.
+    state*: TransactionState
+    id*: string
+    root*: string
+    historyPath*: string
+
+const journalTailBytes = 4096
+
+proc journalSummary*(journalPath: string): JournalSummary =
+  ## Reads only the header and the tail of the journal, so callers can skip
+  ## settled journals without parsing their operation records.
+  var journal: File
+  if not open(journal, journalPath, fmRead):
+    raise newException(IOError, "cannot open transaction journal " & journalPath)
+  defer: journal.close()
+  var header: string
+  if not journal.readLine(header) or isEmptyOrWhitespace(header):
+    raise newException(ValueError, "empty transaction journal")
+  let first = parseJson(header)
+  if first.kind != JObject:
+    raise newException(ValueError, "invalid transaction journal header")
+  if first.hasKey("operations"):
+    # Version 1 compatibility: the journal is a single whole-document record.
+    result.state = parseState(first["state"].getStr())
+    result.id = first["id"].getStr()
+    result.root = first["root"].getStr()
+    return
+  if first.getOrDefault("record").getStr() != "header":
+    raise newException(ValueError, "invalid transaction journal header")
+  result.id = first["id"].getStr()
+  result.root = first["root"].getStr()
+  result.historyPath = first.getOrDefault("historyPath").getStr()
+  result.state = if first.hasKey("state"): parseState(first["state"].getStr())
+    else: tsActive
+  let size = getFileSize(journalPath)
+  if size <= 0: return
+  # Read one byte before the window: a window that already begins on a
+  # newline is at a record boundary, not a partial record.
+  let windowStart = max(0, size - journalTailBytes - 1)
+  setFilePos(journal, windowStart)
+  var buffer = newString(journalTailBytes + 1)
+  let count = journal.readBuffer(addr buffer[0], buffer.len)
+  if count <= 0: return
+  var tail = buffer[0 ..< count]
+  if windowStart > 0:
+    if tail[0] == '\n':
+      tail = tail[1 .. ^1]
+    else:
+      let firstNewline = tail.find('\n')
+      if firstNewline < 0: return
+      tail = tail[firstNewline + 1 .. ^1]
+  # Only newline-terminated records are evidence; a torn trailing write is
+  # ignored so the caller can still classify the journal from its header.
+  let lastNewline = tail.rfind('\n')
+  if lastNewline < 0: return
+  let complete = tail[0 ..< lastNewline]
+  var lastLine = ""
+  for line in complete.splitLines():
+    if not isEmptyOrWhitespace(line): lastLine = line
+  if lastLine.len == 0: return
+  let record = parseJson(lastLine)
+  if record.kind == JObject and record.getOrDefault("record").getStr() == "state":
+    result.state = parseState(record["state"].getStr())
+
+proc historyArchivePath*(session, id: string): string =
+  ## Operation log of one committed transaction, stored with its history record.
+  session / "members" / (id & ".json")
+
+proc writeHistoryArchive*(session: string, tx: Transaction) =
+  ## Publish the durable copy of a committed transaction's operations. Written
+  ## before the history entry so the crash journal can then be deleted.
+  let base = session / "members"
+  if not dirExists(base):
+    createDir(base)
+    if dirExists(session): syncPath(session)
+  var operations = newJArray()
+  for op in tx.operations:
+    operations.add( %* {"kind": $op.kind, "path": op.path,
+      "backupPath": op.backupPath, "mode": op.mode, "uid": op.uid,
+      "gid": op.gid, "timestamp": op.timestamp})
+  durableWrite(historyArchivePath(session, tx.id), $( %* {"version": 1,
+    "id": tx.id, "packageName": tx.packageName, "root": tx.root,
+    "state": $tsCommitted, "historyPath": session, "operations": operations}))
+
+proc loadHistoryArchive*(session, id: string): Transaction =
+  ## Load a transaction whose operations live in the history record.
+  let path = historyArchivePath(session, id)
+  if not fileExists(path):
+    raise newException(IOError, "missing history archive " & path)
+  let data = parseJson(readFile(path))
+  if data.kind != JObject or data.getOrDefault("version").getInt() != 1 or
+      data.getOrDefault("id").getStr() != id or not data.hasKey("operations") or
+      data["operations"].kind != JArray or not data.hasKey("state"):
+    raise newException(IOError, "invalid history archive " & path)
+  result = Transaction(id: id,
+    packageName: data.getOrDefault("packageName").getStr(),
+    journalPath: kpkgJournalDir & "/" & id & ".journal",
+    root: data.getOrDefault("root").getStr(), operations: @[],
+    state: parseState(data["state"].getStr()),
+    historyPath: data.getOrDefault("historyPath").getStr())
+  for node in data["operations"]:
+    result.operations.add(parseOperation(node))
+
+proc loadHistoryMember*(session, id: string): Transaction =
+  ## Undo and recovery evidence: the history archive first, then the legacy
+  ## crash journal that older records still rely on.
+  if fileExists(historyArchivePath(session, id)):
+    return loadHistoryArchive(session, id)
+  let journal = kpkgJournalDir & "/" & id & ".journal"
+  if fileExists(journal):
+    return loadTransaction(journal)
+  raise newException(IOError, "missing history evidence for " & id)
+
+proc dropJournal(journalPath: string): bool =
+  ## Remove a journal without syncing; bulk callers sync the directory once.
+  if journalPath.len == 0 or not fileExists(journalPath): return false
+  removeFile(journalPath)
+  true
+
+proc retireJournal*(journalPath: string): bool =
+  ## Delete one crash journal and make the removal durable.
+  result = dropJournal(journalPath)
+  if result and dirExists(parentDir(journalPath)): syncPath(parentDir(journalPath))
+
+proc retireCommittedJournal*(tx: Transaction) =
+  ## Drop the crash journal once the history record owns the operations.
+  discard retireJournal(tx.journalPath)
 
 proc newTransaction*(packageName: string, root: string): Transaction =
   ## Create a new transaction for package installation
@@ -502,8 +649,15 @@ proc validateHistoryRestorePlan*(marker: string, plan: JsonNode) =
     raise newException(IOError, "invalid history restore marker")
   if symlinkExists(marker & ".partial") or dirExists(marker & ".partial"):
     raise newException(IOError, "unsafe history restore cursor staging")
-  var markerAncestor = parentDir(marker)
-  while markerAncestor.len > 0:
+  # The journal directory itself may be reached through a platform symlink
+  # (for example /tmp -> /private/tmp on macOS). Validate only the path below
+  # that configured boundary; a symlinked journal directory is vetted by the
+  # caller that configured it, while nested markers still cannot hide behind
+  # an untrusted ancestor.
+  let journalBoundary = normalizedPath(kpkgJournalDir)
+  var markerAncestor = parentDir(restoreCanonical(marker))
+  while markerAncestor.len > 0 and markerAncestor != journalBoundary and
+      not restoreWithin(markerAncestor, journalBoundary):
     if symlinkExists(markerAncestor):
       raise newException(IOError, "unsafe history restore marker ancestor")
     let next = parentDir(markerAncestor)
@@ -512,6 +666,8 @@ proc validateHistoryRestorePlan*(marker: string, plan: JsonNode) =
   let history = root / "var/lib/kpkg/history"
   var sessions: seq[string]
   var journals: seq[string]
+  var archives: seq[string]
+  var members = initTable[string, Transaction]()
   var operations: seq[Operation]
   var batches: seq[string]
   var session = ""
@@ -554,7 +710,11 @@ proc validateHistoryRestorePlan*(marker: string, plan: JsonNode) =
         let kind = restoreField(value, "kind", JString).getStr()
         if id.len == 0 or '/' in id or '\\' in id or id in [".", ".."]:
           raise newException(IOError, "invalid restore member ID")
-        if kind == "journal": journals.add(kpkgJournalDir / (id & ".journal"))
+        if kind == "journal":
+          let journal = kpkgJournalDir / (id & ".journal")
+          journals.add(journal)
+          archives.add(historyArchivePath(directory, id))
+          members[journal] = loadHistoryMember(directory, id)
         elif kind == "batch": batches.add(kpkgJournalDir / ("batch-" & id & ".batch"))
         else: raise newException(IOError, "invalid restore member kind")
     elif data.hasKey("ids"):
@@ -563,22 +723,41 @@ proc validateHistoryRestorePlan*(marker: string, plan: JsonNode) =
         let id = value.getStr()
         if id.len == 0 or '/' in id or '\\' in id or id in [".", ".."]:
           raise newException(IOError, "invalid restore member ID")
-        journals.add(kpkgJournalDir / (id & ".journal"))
+        let journal = kpkgJournalDir / (id & ".journal")
+        journals.add(journal)
+        archives.add(historyArchivePath(directory, id))
+        members[journal] = loadHistoryMember(directory, id)
     elif directory == session:
       # Pending recovery journals must carry the exact session identity.
       for journal in walkFiles(kpkgJournalDir / "*.journal"):
         let tx = loadTransaction(journal)
         if tx.historyPath == session: journals.add(journal)
     else: raise newException(IOError, "missing restore membership")
+  proc memberTransaction(journal: string): Transaction =
+    ## Member evidence lives with the history record once the journal is gone.
+    if members.hasKey(journal): return members[journal]
+    if fileExists(journal) or symlinkExists(journal): return loadTransaction(journal)
+    let name = lastPathPart(journal)
+    let id = if name.endsWith(".journal"): name[0 ..< name.len - ".journal".len] else: name
+    for directory in sessions:
+      if fileExists(historyArchivePath(directory, id)):
+        return loadHistoryArchive(directory, id)
+    raise newException(IOError, "missing history restore evidence: " & journal)
+
   for journal in journals:
-    let tx = loadTransaction(journal)
+    let tx = memberTransaction(journal)
     if normalizedPath(absolutePath(tx.root)) != root or
         (session.len > 0 and tx.historyPath != session):
       raise newException(IOError, "restore journal identity mismatch")
     for op in tx.operations: operations.add(op)
+  # Journal, backup and install roots are configured trust boundaries. Their
+  # platform prefixes may themselves be symlinks (/tmp on macOS), so evidence
+  # checks stop at the boundary instead of rejecting the entire path.
+  let evidenceBoundaries = @[root, normalizedPath(kpkgJournalDir),
+      normalizedPath(kpkgBackupDir)]
   proc sourceAncestors(path: string) =
     var ancestor = parentDir(path)
-    while ancestor.len > 0:
+    while ancestor.len > 0 and ancestor notin evidenceBoundaries:
       if symlinkExists(ancestor) or not dirExists(ancestor):
         raise newException(IOError, "unsafe recovery evidence ancestor: " & ancestor)
       let next = parentDir(ancestor)
@@ -600,7 +779,7 @@ proc validateHistoryRestorePlan*(marker: string, plan: JsonNode) =
     raise newException(IOError, "unsupported recovery destination: " & path)
   proc parents(path: string) =
     var ancestor = parentDir(path)
-    while ancestor.len > 0:
+    while ancestor.len > 0 and ancestor notin evidenceBoundaries:
       if nodeKind(ancestor) notin {'a', 'd'}:
         raise newException(IOError, "unsafe recovery ancestor: " & ancestor)
       state[ancestor] = 'd'
@@ -691,8 +870,11 @@ proc validateHistoryRestorePlan*(marker: string, plan: JsonNode) =
       var permitted = false
       if kind == "write":
         let contents = restoreField(step, "contents", JString).getStr()
-        permitted = path in journals or (parentDir(path) in sessions and lastPathPart(path) in ["entry.json", "recovered.json"])
-        if path in journals:
+        permitted = path in journals or path in archives or
+          (parentDir(path) in sessions and lastPathPart(path) in ["entry.json", "recovered.json"])
+        if path in journals and not fileExists(path) and not symlinkExists(path):
+          discard # Journal already retired; the history archive holds the state.
+        elif path in journals:
           let existing = readFile(path).strip()
           let proposed = contents.strip()
           let first = parseJson(existing.splitLines()[0])
@@ -716,12 +898,17 @@ proc validateHistoryRestorePlan*(marker: string, plan: JsonNode) =
             var expected = parseJson(readFile(path))
             expected["state"] = %"undone"
             if data != expected: raise newException(IOError, "restore entry write changes evidence")
+          elif path in archives:
+            var expected = parseJson(readFile(path))
+            expected["state"] = %($tsRolledBack)
+            if data != expected: raise newException(IOError, "invalid history archive state write")
           elif restoreField(data, "state", JString).getStr() != "recovered":
             raise newException(IOError, "invalid recovered metadata state")
         if symlinkExists(path) or symlinkExists(path & ".partial") or dirExists(path & ".partial"):
           raise newException(IOError, "unsafe restore write target")
       else:
-        permitted = session.len > 0 and path == session / "pending.json"
+        permitted = session.len > 0 and (path == session / "pending.json" or
+          path in archives)
         if path in batches and session.len > 0:
           if fileExists(path):
             let batch = parseJson(readFile(path))
@@ -924,7 +1111,10 @@ proc rollback*(tx: Transaction) =
   debug "Rollback complete for transaction: " & tx.id
 
 proc commit*(tx: Transaction) =
-  ## Mark transaction complete and retain its journal and backups for history.
+  ## Mark transaction complete and retain its backups for history. An unlinked
+  ## transaction has no history record to keep its operations for, so its crash
+  ## journal is removed here; linked journals are retired after the history
+  ## entry is durable (see finishHistory in ./history).
   if tx.state != tsActive:
     debug "Transaction " & tx.id & " is not active, cannot commit"
     return
@@ -934,6 +1124,8 @@ proc commit*(tx: Transaction) =
   tx.state = tsCommitted
   tx.appendState()
   tx.closeJournal()
+  if tx.historyPath.len == 0:
+    tx.retireCommittedJournal()
 
   debug "Transaction committed: " & tx.id
 
@@ -1021,8 +1213,86 @@ proc recoverBatchJournals*(): bool =
     except CatchableError as e:
       raise newException(IOError, "Failed to recover batch journal " & marker & ": " & e.msg)
 
+proc historyEntryIds(session: string): seq[string] =
+  ## Legacy provenance must be read in full. A truncated or malformed entry
+  ## is a hard failure so settlement cannot drop journals whose history link
+  ## is merely beyond an old 64 KiB read window.
+  let path = session / "entry.json"
+  if not fileExists(path):
+    raise newException(IOError, "missing history entry: " & path)
+  let data = parseJson(readFile(path))
+  if data.kind != JObject:
+    raise newException(IOError, "invalid history entry: " & path)
+  for value in restoreField(data, "ids", JArray):
+    if value.kind != JString:
+      raise newException(IOError, "invalid history entry ID: " & path)
+    let id = value.getStr()
+    if id.len == 0 or id in [".", ".."] or '/' in id or '\\' in id:
+      raise newException(IOError, "invalid history entry ID: " & path)
+    result.add(id)
+
+proc canonicalRootPath(root: string): string =
+  normalizedPath(absolutePath(if root.len == 0: "/" else: root))
+
+proc legacyHistoryIndex(root: string): Table[string, string] =
+  ## Transaction IDs referenced by history records that predate journal links.
+  result = initTable[string, string]()
+  let base = canonicalRootPath(root) / "var/lib/kpkg/history"
+  if not dirExists(base): return
+  for kind, path in walkDir(base):
+    if kind != pcDir: continue
+    if fileExists(path / "entry.json"):
+      for id in historyEntryIds(path):
+        result[id] = path
+    elif fileExists(path / "pending.json"):
+      # A legacy journal committed inside a rolled-back pending session has
+      # no entry.json. Its member IDs still belong to that session and must
+      # not be pruned before its pending.json is removed.
+      try:
+        let data = parseJson(readFile(path / "pending.json"))
+        if data.hasKey("members") and data["members"].kind == JArray:
+          for member in data["members"]:
+            if member.kind != JObject or not member.hasKey("id"): continue
+            let id = member["id"].getStr()
+            if id.len > 0: result[id] = path
+      except CatchableError:
+        raise newException(IOError, "invalid pending history membership: " & path)
+
+proc pruneSettledJournals*(): int =
+  ## Deletes journals that no longer carry recovery evidence: committed
+  ## transactions whose operations are archived with their history record, and
+  ## rolled-back journals nothing references. Active journals, batch markers and
+  ## journals a pending session or restore plan still needs are left alone.
+  if not dirExists(kpkgJournalDir): return 0
+  if hasPendingHistoryRestore(): return 0
+  for marker in walkFiles(kpkgJournalDir & "/batch-*.batch"): return 0
+  var indexes = initTable[string, Table[string, string]]()
+  for journal in walkFiles(kpkgJournalDir & "/*.journal"):
+    try:
+      let summary = journalSummary(journal)
+      if summary.state == tsActive: continue
+      var session = summary.historyPath
+      if session.len == 0:
+        # Legacy journals only name their history record through their ID.
+        let root = canonicalRootPath(summary.root)
+        if not indexes.hasKey(root): indexes[root] = legacyHistoryIndex(root)
+        if indexes[root].hasKey(summary.id): session = indexes[root][summary.id]
+      if session.len > 0 and dirExists(session):
+        if fileExists(session / "pending.json") or symlinkExists(session / "pending.json"):
+          continue
+        if not fileExists(session / "entry.json"):
+          continue
+        if summary.state == tsCommitted and
+            not fileExists(historyArchivePath(session, summary.id)):
+          writeHistoryArchive(session, loadTransaction(journal))
+      if dropJournal(journal): inc result
+    except CatchableError as e:
+      warn "cannot retire transaction journal " & journal & ": " & e.msg
+  if result > 0: syncPath(kpkgJournalDir)
+
 proc getActiveTransactions*(): seq[Transaction] =
-  ## Find all incomplete transactions (for crash recovery)
+  ## Find all incomplete transactions (for crash recovery). Settled journals are
+  ## classified from their header and tail, so their operations are not parsed.
   result = @[]
 
   if not dirExists(kpkgJournalDir):
@@ -1030,6 +1300,8 @@ proc getActiveTransactions*(): seq[Transaction] =
 
   for journalFile in walkFiles(kpkgJournalDir & "/*.journal"):
     try:
+      if journalSummary(journalFile).state != tsActive:
+        continue
       let tx = loadTransaction(journalFile)
       if tx.state == tsActive:
         result.add(tx)
@@ -1045,6 +1317,7 @@ proc recoverFromCrash*(): bool =
   let activeTxs = getActiveTransactions()
 
   if activeTxs.len == 0:
+    discard pruneSettledJournals()
     return result
 
   warn "Found " & $activeTxs.len & " incomplete transaction(s) from previous run"
@@ -1058,6 +1331,7 @@ proc recoverFromCrash*(): bool =
     except CatchableError as e:
       raise newException(IOError, "Failed to rollback transaction " & tx.id & ": " & e.msg)
 
+  discard pruneSettledJournals()
   return true
 
 proc cleanupOldRolledBackTransactions*(maxAgeDays: int = 7) =

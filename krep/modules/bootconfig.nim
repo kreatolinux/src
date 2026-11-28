@@ -1,5 +1,6 @@
 ## Init-independent live boot configuration. No kpkg or CLI initialization here.
-import std/[os, strutils]
+import std/[algorithm, os, strutils, tables]
+import ../../kpkg/modules/rootfs/[kongue_document, types]
 
 proc validateInitPath*(init: string) =
   ## Keep the path safe for a single kernel command-line argument.
@@ -53,13 +54,21 @@ proc initOverlayPath*(dataDir, initSystem: string): string =
     if ch notin {'a'..'z', 'A'..'Z', '0'..'9', '_', '-'}: return ""
   result = dataDir / "overlays" / initSystem
 
+proc isForeignMetadata(name: string): bool =
+  ## AppleDouble sidecars and Finder state is filesystem bookkeeping, never
+  ## image content, even when an overlay tree was copied from macOS.
+  name == ".DS_Store" or name.startsWith("._")
+
 proc copyRootfsOverlay(source, rootfs: string, relative = "") =
   ## Resolve destination directories with chroot semantics. In particular, an
   ## absolute /etc symlink in the image must never direct writes into host /etc.
   let destinationDir = resolveRootfsPath(rootfs, relative)
+  let existed = fileExists(destinationDir) or dirExists(destinationDir) or
+      symlinkExists(destinationDir)
   createDir(destinationDir)
   for kind, sourcePath in walkDir(source):
     let child = relative / sourcePath.extractFilename
+    if isForeignMetadata(sourcePath.extractFilename): continue
     if kind == pcDir:
       copyRootfsOverlay(sourcePath, rootfs, child)
     else:
@@ -76,17 +85,161 @@ proc copyRootfsOverlay(source, rootfs: string, relative = "") =
         copyFileWithPermissions(sourcePath, destination,
             ignorePermissionErrors = false)
       of pcDir: discard
-  setFilePermissions(destinationDir, getFilePermissions(source))
+  # Only the directories this overlay creates take its modes; an existing
+  # rootfs directory such as /etc keeps the permissions it was built with.
+  if not existed:
+    setFilePermissions(destinationDir, getFilePermissions(source))
 
-proc prepareLiveRootfs*(rootfs, dataDir, initSystem, init: string) =
-  ## Bundled overlays do not change passwords, getty settings, or firstboot.
-  ## A user-supplied overlay can intentionally customize those settings.
+type
+  OverlayFragment* = object
+    ## One optional piece of the live image, selected by the features the staged
+    ## rootfs has. The manifest is declarative Kongue; conditions are literal
+    ## rootfs-relative paths that are resolved with chroot semantics.
+    name*, description*, init*: string
+    requires*, requiresAny*, excludes*: seq[string]
+    dir*: string            ## Fragment directory: the manifest and overlay/
+
+const
+  fragmentManifestName* = "fragment.kg"
+  fragmentOverlayDir* = "overlay"
+  fragmentScalars = ["description", "init"]
+  fragmentLists = ["requires", "requires_any", "excludes"]
+
+proc validateFragmentPath(value, field, source: string) =
+  ## Conditions name files in the rootfs being staged, not patterns or host paths.
+  template fail(why: string) =
+    raise newException(ValueError, source & ": " & field & ": " & why & ": '" &
+      value & "'")
+  if value.len == 0 or value.startsWith("/") or value.endsWith("/"):
+    fail("condition paths must be non-empty rootfs-relative paths")
+  for part in value.split('/'):
+    if part in ["", ".", ".."]:
+      fail("condition path components must not be empty, '.' or '..'")
+  for ch in value:
+    if ch in {'\0', '\n', '\r', '*', '?'}:
+      fail("condition paths are literal, not patterns")
+
+proc parseFragmentManifest*(content, source: string): OverlayFragment =
+  ## Callers get one error type, whatever the Kongue layer reports.
+  var doc: KongueDocument
+  try:
+    doc = parseDeclarativeKongue(content, source)
+    requireKnownFields(doc, source, fragmentScalars, fragmentLists)
+  except DeclarativeKongueError as e:
+    raise newException(ValueError, e.msg)
+  result.description = doc.scalar("description")
+  if result.description.len == 0:
+    raise newException(ValueError, source & ": missing required field 'description'")
+  result.init = doc.scalar("init")
+  result.requires = doc.list("requires")
+  result.requiresAny = doc.list("requires_any")
+  result.excludes = doc.list("excludes")
+  # An empty list would read as "no condition" and make the fragment
+  # unconditional, which is never what an author meant.
+  for field in fragmentLists:
+    if doc.lists.hasKey(field) and doc.lists[field].len == 0:
+      raise newException(ValueError, source & ": " & field &
+          " needs at least one path")
+  for path in result.requires:
+    validateFragmentPath(path, "requires", source)
+  for path in result.requiresAny:
+    validateFragmentPath(path, "requires_any", source)
+  for path in result.excludes:
+    validateFragmentPath(path, "excludes", source)
+
+proc loadFragment*(dir: string): OverlayFragment =
+  let manifest = dir / fragmentManifestName
+  result = parseFragmentManifest(readFile(manifest), manifest)
+  result.name = dir.extractFilename
+  result.dir = dir
+
+proc discoverFragments*(dataDir: string): seq[OverlayFragment] =
+  ## Every fragment below dataDir/fragments, in directory-name order.
+  let root = dataDir / "fragments"
+  if not dirExists(root): return
+  var names: seq[string]
+  for kind, path in walkDir(root):
+    if kind == pcDir: names.add path.extractFilename
+  names.sort(system.cmp[string])
+  for name in names:
+    if not fileExists(root / name / fragmentManifestName):
+      raise newException(ValueError, "Live overlay fragment has no " &
+          fragmentManifestName & ": " & (root / name))
+    result.add loadFragment(root / name)
+
+proc pathExistsInRootfs*(rootfs, relative: string): bool =
+  ## Resolve inside the rootfs, so absolute links and usr-merged directories do
+  ## not look at the host, and a dangling link does not count as present. A path
+  ## that cannot be resolved (a link loop, an unreadable directory) counts as
+  ## absent rather than failing the build.
+  try:
+    let resolved = resolveRootfsPath(rootfs, "/" & relative)
+    fileExists(resolved) or dirExists(resolved)
+  except CatchableError:
+    false
+
+proc fragmentApplies*(fragment: OverlayFragment, rootfs, initSystem: string): bool =
+  if fragment.init.len > 0 and fragment.init != initSystem: return false
+  for path in fragment.requires:
+    if not pathExistsInRootfs(rootfs, path): return false
+  if fragment.requiresAny.len > 0:
+    var found = false
+    for path in fragment.requiresAny:
+      if pathExistsInRootfs(rootfs, path): found = true
+    if not found: return false
+  for path in fragment.excludes:
+    if pathExistsInRootfs(rootfs, path): return false
+  true
+
+proc selectFragments*(rootfs, dataDir, initSystem: string): seq[OverlayFragment] =
+  ## Select against the input rootfs, before any overlay is copied, so a
+  ## condition always describes the image rather than what an overlay added.
+  for fragment in discoverFragments(dataDir):
+    if fragmentApplies(fragment, rootfs, initSystem): result.add fragment
+
+proc overlayPaths(source, relative: string, paths: var seq[string]) =
+  for kind, path in walkDir(source):
+    if isForeignMetadata(path.extractFilename): continue
+    let child = relative / path.extractFilename
+    if kind == pcDir: overlayPaths(path, child, paths)
+    else: paths.add child
+
+proc applyFragments(rootfs: string, fragments: seq[OverlayFragment]): seq[string] =
+  ## Fragments may replace base overlay files, but never each other's: two
+  ## fragments writing one path is a data error, not a precedence rule. Paths
+  ## are compared after chroot resolution, so etc/x and usr/etc/x collide when
+  ## the rootfs links /etc to /usr/etc.
+  var written = initTable[string, string]()
+  for fragment in fragments:
+    let overlay = fragment.dir / fragmentOverlayDir
+    if dirExists(overlay):
+      var paths: seq[string]
+      overlayPaths(overlay, "", paths)
+      for path in paths:
+        let destination = resolveRootfsPath(rootfs, "/" & path)
+        if written.hasKey(destination) and written[destination] != fragment.name:
+          raise newException(ValueError, "Live overlay fragments '" &
+            written[destination] & "' and '" & fragment.name &
+            "' both write /" & path)
+        written[destination] = fragment.name
+      copyRootfsOverlay(overlay, rootfs)
+    result.add fragment.name
+
+proc prepareLiveRootfs*(rootfs, dataDir, initSystem, init: string): seq[string]
+    {.discardable.} =
+  ## Stage the shared overlay, the init-specific overlay, then the fragments
+  ## whose conditions the rootfs meets. Returns the applied fragment names.
+  ## Live policy (accounts, host name, getty, sshd) is package content, so the
+  ## bundled data directory stages nothing; a user-supplied overlay can
+  ## intentionally customize an image.
+  let selected = selectFragments(rootfs, dataDir, initSystem)
   let sharedOverlay = dataDir / "overlay"
   if dirExists(sharedOverlay):
     copyRootfsOverlay(sharedOverlay, rootfs)
   let specificOverlay = initOverlayPath(dataDir, initSystem)
   if specificOverlay != "" and dirExists(specificOverlay):
     copyRootfsOverlay(specificOverlay, rootfs)
+  result = applyFragments(rootfs, selected)
   validateRootfsInit(rootfs, init)
 
 proc liveDracutArgs*(kernelVersion, output: string, modulesDir = "",

@@ -1,0 +1,20 @@
+[
+ {
+  "name": "nightly"
+ },
+ {
+  "name": "2.1.0"
+ },
+ {
+  "name": "latest"
+ },
+ {
+  "name": "2.0.9"
+ },
+ {
+  "name": "2.2.0.beta"
+ },
+ {
+  "name": "ci-test"
+ }
+]

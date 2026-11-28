@@ -219,14 +219,38 @@ proc patternToRegex(pattern: string): Regex2 =
     regexStr = regexStr.replace("*", ".*")
     return re2("^" & regexStr & "$")
 
+proc rawConfigValue(section, key: string): string =
+  ## Read a value as written in kpkg.conf. parsecfg stops an unquoted value at
+  ## `*` (`excludePkgs=linux-*` parses as `linux-`), which breaks exclude globs.
+  if not fileExists(configPath):
+    return getConfigValue(section, key)
+  var current = ""
+  for raw in lines(configPath):
+    let line = raw.strip()
+    if line.len == 0 or line[0] in {'#', ';'}:
+      continue
+    if line[0] == '[' and line.endsWith("]"):
+      current = line[1 .. ^2].strip()
+      continue
+    if current != section:
+      continue
+    let eq = line.find('=')
+    if eq < 0 or line[0 ..< eq].strip() != key:
+      continue
+    result = line[eq + 1 .. ^1].strip()
+    if result.len >= 2 and result[0] == '"' and result[^1] == '"':
+      result = result[1 .. ^2]
+    return
+  return getConfigValue(section, key)
+
 proc getExcludedPkgs*(repo: string = ""): seq[string] =
   result = @[]
-  let globalExcludes = getConfigValue("Options", "excludePkgs").split(" ")
+  let globalExcludes = rawConfigValue("Options", "excludePkgs").split(" ")
   for p in globalExcludes:
     if not isEmptyOrWhitespace(p):
       result.add(p)
   if not isEmptyOrWhitespace(repo):
-    let repoExcludes = getConfigValue("Exclude:" & repo, "excludePkgs").split(" ")
+    let repoExcludes = rawConfigValue("Exclude:" & repo, "excludePkgs").split(" ")
     for p in repoExcludes:
       if not isEmptyOrWhitespace(p) and p notin result:
         result.add(p)
@@ -248,3 +272,20 @@ proc isExcluded*(package: string, repo: string = ""): bool =
     except CatchableError:
       warn "Invalid exclude pattern: " & pattern
   return false
+
+
+proc partitionExcluded*(packages: seq[string],
+                        repoOf: proc(name: string): string,
+                        isInstalled: proc(name: string): bool):
+    tuple[kept, skipped, missing: seq[string]] =
+  ## Apply exclude patterns to packages kpkg pulled in by itself
+  ## (dependencies and dependents), not only to the names the user typed.
+  ## `skipped` is excluded but installed; `missing` is excluded and absent.
+  for name in packages:
+    if isEmptyOrWhitespace(name):
+      continue
+    if isExcluded(name, lastPathPart(repoOf(name))):
+      if isInstalled(name): result.skipped.add(name)
+      else: result.missing.add(name)
+    else:
+      result.kept.add(name)

@@ -53,7 +53,7 @@ suite "rootless history safety":
     check readFile(payload) == "old"
     check readFile(metadata / "run") == "old metadata"
     for journal in [tx, rt]:
-      removeFile(journal.journalPath)
+      if fileExists(journal.journalPath): removeFile(journal.journalPath)
       removeDir(kpkgBackupDir / journal.id)
 
   test "untracked descendants and pending operations refuse before restore":
@@ -80,7 +80,7 @@ suite "rootless history safety":
     cancelHistory(pending)
     undoHistory(tx.id, root)
     check not fileExists(root / kpkgDbPath)
-    removeFile(tx.journalPath)
+    if fileExists(tx.journalPath): removeFile(tx.journalPath)
     removeDir(kpkgBackupDir / tx.id)
 
   test "rollback retains target batch and undo checks ancestor symlinks":
@@ -115,7 +115,7 @@ suite "rootless history safety":
     undoHistory(journals[0].id, root)
     check not fileExists(root / "owned/payload")
     for tx in journals:
-      removeFile(tx.journalPath)
+      if fileExists(tx.journalPath): removeFile(tx.journalPath)
       removeDir(kpkgBackupDir / tx.id)
 
   test "reinstall preserves untracked files in a pre-existing directory":
@@ -144,7 +144,7 @@ suite "rootless history safety":
     check dirExists(directory)
     check not fileExists(payload)
     check readFile(directory / "__pycache__/local.pyc") == "untracked"
-    removeFile(tx.journalPath)
+    if fileExists(tx.journalPath): removeFile(tx.journalPath)
     removeDir(kpkgBackupDir / tx.id)
 
   test "clean prunes old history and backups but preserves recent entries":
@@ -175,7 +175,9 @@ suite "rootless history safety":
     check cleanHistory(root, 30) == 1
     check not fileExists(txs[0].journalPath)
     check not dirExists(kpkgBackupDir / txs[0].id)
-    check fileExists(txs[1].journalPath)
+    # Retained records keep their evidence next to the history entry.
+    check not fileExists(txs[1].journalPath)
+    check loadHistoryMember(listHistory(root)[0].path, txs[1].id).id == txs[1].id
     check listHistory(root).len == 1
     check packageExistsExact("pkg0", root)
     check packageExistsExact("pkg1", root)

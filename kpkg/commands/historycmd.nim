@@ -155,6 +155,75 @@ proc historyRollback*(id: seq[string], root = "/", yes = false, color = true) =
   ## Revert everything after the selected transaction; keep it.
   runHistory(@["rollback"] & id, root = root, yes = yes, color = color)
 
+proc historyPrune*(keep = -1, olderThan = -1, dryRun = false, root = "/",
+                   yes = false, color = true) =
+  ## Delete old history records and their rollback backups.
+  let useColor = color and stdout.isatty() and not existsEnv("NO_COLOR") and
+      getEnv("TERM") != "dumb"
+  let historyRoot = normalizedPath(absolutePath(if root.len == 0: "/" else: root))
+  if keep < 0 and olderThan < 0:
+    fatal("usage: kpkg history prune [--keep N] [--older-than DAYS] [--dry-run] [--root=PATH] [--yes]")
+  try:
+    if not dryRun and not isAdmin():
+      fatal("you have to be root for this action.")
+    var frozenIds: seq[string]
+    var lockHeld = false
+    # Preview under the lock, then release it before waiting for the user.
+    try:
+      if not dryRun:
+        isKpkgRunning()
+        checkLockfile()
+        createLockfile()
+        lockHeld = true
+        clearErrorCallback()
+      let targets = pruneHistory(historyRoot, keep, olderThan, dryRun = true)
+      if targets.len == 0:
+        echo "Nothing to prune for " & historyRoot
+        return
+      for entry in targets: frozenIds.add(entry.id)
+      echo colorize(if dryRun: "Transactions that would be pruned"
+          else: "Transactions to prune", historyBold, useColor) & "  " &
+          colorize(historyRoot & " | " & $targets.len & " oldest records",
+              historyMuted, useColor)
+      echo ""
+      for line in historyTable(targets, useColor): echo line
+      echo ""
+      if dryRun:
+        echo "Dry run: nothing was removed."
+        return
+    finally:
+      if lockHeld:
+        removeLockfile()
+        clearErrorCallback()
+
+    if not yes:
+      stdout.write "Permanently remove these records and their rollback backups? (y/N) "
+      if stdin.readLine().strip().toLowerAscii() notin ["y", "yes"]:
+        echo "Cancelled."
+        return
+
+    # Reacquire and revalidate the exact IDs shown to the user.
+    lockHeld = false
+    try:
+      isKpkgRunning()
+      checkLockfile()
+      createLockfile()
+      lockHeld = true
+      clearErrorCallback()
+      var currentIds: seq[string]
+      for entry in pruneHistory(historyRoot, keep, olderThan, dryRun = true):
+        currentIds.add(entry.id)
+      if currentIds != frozenIds:
+        fatal("history changed while waiting for confirmation; retry prune")
+      let removed = pruneHistory(historyRoot, keep, olderThan).len
+      echo "Pruned " & $removed & " transaction(s) and their rollback backups."
+    finally:
+      if lockHeld:
+        removeLockfile()
+        clearErrorCallback()
+  except CatchableError as e:
+    fatal("history: " & e.msg)
+
 proc historyStatus*(root = "/") =
   ## Inspect interrupted history work without taking a mutation lock.
   let historyRoot = normalizedPath(absolutePath(if root.len == 0: "/" else: root))

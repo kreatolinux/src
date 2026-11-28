@@ -543,6 +543,65 @@ suite "daemon: native core and control socket":
     big.close()
     check stop(d) == 0
 
+  test "--ready-fd: one 'R' after startup completed, then EOF; misuse exits 2":
+    resetFixture()
+    for args in [@["--ready-fd", "3"], @["--user", "--ready-fd", "2"],
+                 @["--user", "--ready-fd"], @["--user", "--ready-fd", "x"],
+                 @["--user", "--ready-fd", "3", "extra"]]:
+      let p = startProcess(daemonBin, workingDir = fixture, args = args,
+        env = daemonEnv("user"), options = {poStdErrToStdOut})
+      check p.waitForExit(10_000) == 2
+      p.close()
+    # An enabled unit is started during startup: it must not inherit the
+    # readiness descriptor (FD_CLOEXEC), or the reader would never see EOF.
+    nativeService("web", "sleep 30", mode = "user")
+    var first = startDaemon("user")
+    check jumpctl("user", "enable", "web").code == 0
+    check stop(first) == 0
+    var fds: array[2, cint]
+    doAssert posix.pipe(fds) == 0
+    discard fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+    # The shell turns the inherited write end into descriptor 3 and execs.
+    let p = startProcess("/bin/sh", workingDir = fixture,
+      args = ["-c", "exec \"$0\" --user --ready-fd 3 3>&" & $fds[1] & " " & $fds[1] & ">&-",
+              daemonBin],
+      env = daemonEnv("user"), options = {poStdErrToStdOut})
+    discard posix.close(fds[1])
+    daemons.add p
+    proc readByte(timeoutMs: int): string =
+      var pfd = TPollfd(fd: fds[0], events: POLLIN)
+      if posix.poll(addr pfd, 1, cint(timeoutMs)) <= 0: return "timeout"
+      var c: char
+      let n = posix.read(fds[0], addr c, 1)
+      if n == 1: $c elif n == 0: "eof" else: "error"
+    check readByte(20_000) == "R"
+    check p.running
+    check logText("user").contains("startup complete")
+    check waitFor(proc(): bool = logText("user").contains("readiness notified"), 5)
+    check readByte(5_000) == "eof"
+    check jumpctl("user", "status", "web").output.contains("'running'")
+    discard posix.close(fds[0])
+    var d = Daemon(process: p, mode: "user")
+    check stop(d) == 0
+
+  test "a user daemon that exits before startup completes leaves only EOF":
+    resetFixture()
+    var held = startDaemon("user")     # holds the socket: the second one exits
+    var fds: array[2, cint]
+    doAssert posix.pipe(fds) == 0
+    discard fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+    let p = startProcess("/bin/sh", workingDir = fixture,
+      args = ["-c", "exec \"$0\" --user --ready-fd 3 3>&" & $fds[1] & " " & $fds[1] & ">&-",
+              daemonBin],
+      env = daemonEnv("user"), options = {poStdErrToStdOut})
+    discard posix.close(fds[1])
+    check p.waitForExit(15_000) == 1
+    p.close()
+    var buffer: array[4, char]
+    check posix.read(fds[0], addr buffer[0], 4) == 0
+    discard posix.close(fds[0])
+    check stop(held) == 0
+
   test "user-mode shutdown via SIGTERM stops units and removes the socket":
     resetFixture()
     nativeService("web", "sleep 30", mode = "user")

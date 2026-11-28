@@ -91,6 +91,22 @@ proc nativePump*(d: Daemon) =
     try: discard d.reaper.drain()
     except CatchableError: discard
 
+proc runNativeTick*(d: Daemon; tick: proc(): int {.closure.}): int =
+  ## Run serviceHandler's automatic-restart tick inside a pumping native frame.
+  ## `startService` can wait for execPre through `ctx.pump`; the frame makes
+  ## that wait run nested loop turns, so control, session and shutdown triggers
+  ## are still serviced instead of being held behind a reaper-only wait. Nested
+  ## turns skip the tick (nativeStack is non-empty), and the frame is popped
+  ## even if the tick raises.
+  if d.shutdownRequested or d.nativeStack.len > 0 or tick.isNil: return -1
+  # No lifecycle frame is added: a restart waits in the same way as a native
+  # mutating call, but must not stop queued loads or requests from progressing
+  # while execPre runs. Only `nativeStack` marks the pumping wait; nested
+  # turns therefore skip the tick and cannot start another restart.
+  d.nativeStack.add true
+  defer: discard d.nativeStack.pop()
+  tick()
+
 proc ensureStateDir*(d: Daemon; core: string) =
   ## §20.3 step 5: retried before each dispatch once filesystems are ready.
   if not d.filesystemsReady or not d.info.hasKey(core) or d.info[core].stateDirDone: return

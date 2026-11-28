@@ -36,7 +36,7 @@ suite "serviceHandler lifecycle state":
     let ctx = newContext("reaper")
     defer: removeDir(parentDir(ctx.configRoot))
     ctx.decfile("web", "description: \"w\"\ntype: \"simple\"\nservice {\n  exec \"sleep 30\"\n}\n")
-    ctx.startService("web")
+    discard ctx.startService("web")
     let record = ctx.findService("web")
     check record.running
     check readFile(ctx.serviceStateDir("web") / "status") == "running"
@@ -46,7 +46,7 @@ suite "serviceHandler lifecycle state":
     check ctx.lastServiceExitWasRequested("web")
     check readFile(ctx.serviceStateDir("web") / "status") == "stopped with an exit code 143"
     # The status file of a stopped service never blocks the next start.
-    ctx.startService("web")
+    discard ctx.startService("web")
     check ctx.isRunning("web")
     check not ctx.lastServiceExitWasRequested("web")
     ctx.stopService("web")
@@ -57,7 +57,7 @@ suite "serviceHandler lifecycle state":
     defer: removeDir(parentDir(ctx.configRoot))
     ctx.decfile("stubborn", "description: \"s\"\ntype: \"simple\"\nservice {\n" &
       "  exec \"sh -c 'trap \\\"\\\" TERM; while true; do sleep 1; done'\"\n}\n")
-    ctx.startService("stubborn")
+    discard ctx.startService("stubborn")
     sleep(200) # let the shell install its trap
     ctx.stopService("stubborn")
     check not ctx.isRunning("stubborn")
@@ -69,7 +69,7 @@ suite "serviceHandler lifecycle state":
     let marker = parentDir(ctx.configRoot) / "pre-ran"
     ctx.decfile("web", "description: \"w\"\ntype: \"simple\"\nservice {\n" &
       "  exec_pre \"touch " & marker & "\"\n  exec \"sleep 30\"\n}\n")
-    ctx.startService("web")
+    discard ctx.startService("web")
     check fileExists(marker)
     check ctx.reaper.registeredCount == 1 # only the main process remains
     ctx.stopService("web")
@@ -82,7 +82,7 @@ suite "serviceHandler lifecycle state":
       "  exec_pre \"sleep 30\"\n  exec \"sleep 30\"\n}\n")
     let began = epochTime()
     expect CoreError:
-      ctx.startService("hung")
+      discard ctx.startService("hung")
     check epochTime() - began < 5.0
     check not ctx.isRunning("hung")
     check ctx.reaper.registeredCount == 0 # the pre-command was killed and reaped
@@ -124,8 +124,8 @@ suite "serviceHandler lifecycle state":
       "  terminal true\n  exec \"sleep 30\"\n}\n")
     ctx.decfile("daemon", "description: \"d\"\ntype: \"simple\"\nservice {\n" &
       "  exec \"sleep 30\"\n}\n")
-    ctx.startService("getty")
-    ctx.startService("daemon")
+    discard ctx.startService("getty")
+    discard ctx.startService("daemon")
     let getty = ctx.findService("getty").pid
     let daemon = ctx.findService("daemon").pid
     check getpgid(getty) == getpgrp()

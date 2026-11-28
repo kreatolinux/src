@@ -102,6 +102,12 @@ proc skipCommentsAndNewlines(p: var Parser) =
   while p.peek().kind in {tkNewline, tkComment}:
     discard p.advance()
 
+# Forward declarations: a header value or list item may hold a ``${...}``, and
+# the readers for those are defined further down.
+proc tokenSource(tok: Token): string
+proc parseBraceExpression(p: var Parser): string
+proc parseValueText(p: var Parser): string
+
 proc parseString(p: var Parser): string =
   ## Parse a string value (with variable substitution support)
   let tok = p.peek()
@@ -114,35 +120,11 @@ proc parseString(p: var Parser): string =
   else:
     raiseParseError("Expected string but got " & $tok.kind, tok.line, tok.col)
 
-proc parseStringValue(p: var Parser): string =
-  ## Parse a string value, concatenating multiple unquoted tokens
-  ## This handles cases where unquoted values like hex checksums
-  ## are split into multiple tokens by the lexer
-  var parts: seq[string] = @[]
-
-  while true:
-    let tok = p.peek()
-    case tok.kind
-    of tkString:
-      parts.add(tok.value)
-      discard p.advance()
-      break # Quoted strings are complete
-    of tkIdentifier, tkNumber:
-      parts.add(tok.value)
-      discard p.advance()
-      # Check if next token should be part of this value
-      let nextTok = p.peek()
-      if nextTok.kind notin {tkIdentifier, tkNumber}:
-        break
-    else:
-      break
-
-  return parts.join("")
-
 proc parseListItems(p: var Parser): seq[string] =
   ## Parse list items (lines starting with -)
+  ## Comment lines may appear anywhere between items.
   result = @[]
-  p.skipNewlines()
+  p.skipCommentsAndNewlines()
 
   var itemCount = 0
 
@@ -151,21 +133,32 @@ proc parseListItems(p: var Parser): seq[string] =
     if itemCount > maxItems:
       raiseParseError("List exceeded maximum items - possible infinite loop",
           p.peek().line, p.peek().col)
-    discard p.advance() # Skip -
-    p.skipNewlines()
-    result.add(p.parseStringValue())
-    p.skipNewlines()
+    let dash = p.advance() # Skip -
+    # The value belongs to the item's own line: taking the next line's token
+    # would swallow a following `name {` block as an item value.
+    if p.peek().kind in {tkNewline, tkComment, tkEof}:
+      raiseParseError("List item '-' needs a value on the same line", dash.line,
+          dash.col)
+    result.add(p.parseValueText())
+    p.skipCommentsAndNewlines()
 
-proc parseInlineObjectProperties(p: var Parser): seq[tuple[key: string,
-    value: string]] =
+proc parseInlineObjectProperties(p: var Parser, parentCol: int): seq[
+    tuple[key: string, value: string]] =
   ## Parse inline object properties (key: value pairs under a name:)
-  ## Ends when we see a token that isn't an identifier followed by a colon
+  ## Ends at a dedent: the first nested property fixes the block's column and
+  ## a key at or left of the parent column starts a new header entry.
   result = @[]
-  p.skipNewlines()
+  p.skipCommentsAndNewlines()
 
   var propCount = 0
+  var propertyCol = -1
   while propCount < maxItems:
     let tok = p.peek()
+    if propertyCol < 0:
+      if tok.col <= parentCol: break
+      propertyCol = tok.col
+    elif tok.col < propertyCol:
+      break
     if tok.kind != tkIdentifier:
       break
     # Check if this identifier is followed by a colon (key: value pattern)
@@ -174,12 +167,13 @@ proc parseInlineObjectProperties(p: var Parser): seq[tuple[key: string,
       break
     # It's a property: key: value
     let key = p.advance().value # consume identifier
-    discard p.advance() # consume colon
-    p.skipNewlines()
-    let value = p.parseStringValue()
+    let colon = p.advance() # consume colon
+    # A value sits on the key's own line; a nested block below it is not part
+    # of the inline-object form, so it must not become this key's value.
+    let value = if p.peek().line == colon.line: p.parseValueText() else: ""
     result.add((key: key, value: value))
     propCount += 1
-    p.skipNewlines()
+    p.skipCommentsAndNewlines()
 
 proc parseVariableDeclaration(p: var Parser): AstNode =
   ## Parse a variable declaration (name: value or name qualifier: value or name:\n  - item)
@@ -210,20 +204,39 @@ proc parseVariableDeclaration(p: var Parser): AstNode =
 
   p.skipNewlines()
 
-  # Check what follows: list, inline object, or single value
-  if p.peek().kind == tkDash:
+  # A comment line is never a value: skip comment lines after the key and the
+  # line breaks that end them, so a comment may stand between `key:` and its
+  # list, inline object or value.
+  while p.peek().kind == tkComment:
+    discard p.advance()
+    p.skipNewlines()
+
+  # Check what follows: list, inline object, or single value. A nested block
+  # must be indented past the key column; otherwise the next unindented key is
+  # a new declaration, not this key's value.
+  let nested = p.peek().col > nameToken.col
+  if nested and p.peek().kind == tkDash:
     # List variable
     let items = p.parseListItems()
     return newListVariableNode(name, items, op, nameToken.line, qualifier)
-  elif p.peek().kind == tkIdentifier and p.peek(1).kind in {tkColon,
+  elif nested and p.peek().kind == tkIdentifier and p.peek(1).kind in {tkColon,
       tkPlusColon, tkMinusColon}:
     # Inline object: name: \n  key: value\n  key2: value2
-    let properties = p.parseInlineObjectProperties()
+    let properties = p.parseInlineObjectProperties(nameToken.col)
     return newObjectNode(name, properties, nameToken.line)
-  else:
-    # Single value variable
-    let value = p.parseString()
+  elif p.peek().kind == tkEof:
+    # Nothing after the key at all (comments only, or the end of the file).
+    return newVariableNode(name, "", op, nameToken.line, qualifier)
+  elif p.peek().line == nameToken.line:
+    # The value on the key's own line, as written: `parseValueText` keeps a
+    # quoted string's value and a `${...}` reference instead of dropping them.
+    let value = p.parseValueText()
     return newVariableNode(name, value, op, nameToken.line, qualifier)
+  else:
+    # Nothing on the key's own line: an empty value (kongue(5): a key followed
+    # by neither a value nor a nested block), a list and an inline object having
+    # been handled above.
+    return newVariableNode(name, "", op, nameToken.line, qualifier)
 
 proc parseExecCommand(p: var Parser): string =
   ## Parse an exec command - returns raw string value without re-quoting
@@ -239,9 +252,151 @@ proc parseExecCommand(p: var Parser): string =
     raiseParseError("Expected string for exec command but got " & $tok.kind,
         tok.line, tok.col)
 
-proc parseExpression(p: var Parser): string =
-  ## Parse an expression (for conditions, arguments, etc.)
-  ## Handles variable references and basic expressions
+proc tokenSource(tok: Token): string =
+  ## Exact source text of a token (``raw`` is set by ``tokenize``).
+  if tok.raw.len > 0: tok.raw else: tok.value
+
+proc utf8SeqLen(b: char): int =
+  ## Bytes in the UTF-8 sequence that starts with ``b``; 1 for a stray byte.
+  let c = int(uint8(b))
+  if c < 0x80: 1
+  elif c shr 5 == 0b110: 2
+  elif c shr 4 == 0b1110: 3
+  elif c shr 3 == 0b11110: 4
+  else: 1
+
+proc tokenExcerpt(tok: Token, limit = 24): string =
+  ## Short printable form of a token's text for a warning: at most ``limit``
+  ## characters, cut between runes so a UTF-8 sequence is never split, control
+  ## bytes written as escapes.
+  let s = tok.value
+  var i = 0
+  var chars = 0
+  while i < s.len and chars < limit:
+    let b = uint8(s[i])
+    if b < 0x20 or b == 0x7F:
+      case s[i]
+      of '\n': result.add("\\n")
+      of '\t': result.add("\\t")
+      of '\r': result.add("\\r")
+      else: result.add("\\x" & toHex(int(b), 2))
+      inc i
+    else:
+      let n = min(utf8SeqLen(s[i]), s.len - i)
+      result.add(s[i ..< i + n])
+      i += n
+    inc chars
+  if i < s.len:
+    result.add("...")
+
+proc warnStrayText(tok: Token, place: string, warned: var bool) =
+  ## Warn, once per script, about text the parser steps over; ``place`` names
+  ## what that text stands outside of.
+  if warned:
+    return
+  warn("ignoring text outside " & place & " at line " & $tok.line & ": '" &
+      tokenExcerpt(tok) & "'")
+  warned = true
+
+proc parseBraceBody(p: var Parser): string =
+  ## Text inside a ``${...}``, up to (not including) the closing ``}``, kept
+  ## verbatim so a literal in it keeps its quotes for the run-time parser. A
+  ## nested brace does not end it and the line break does: an unclosed ``${``
+  ## is an error, never a block that silently loses its remaining statements.
+  var depth = 0
+  var iterations = 0
+  while true:
+    iterations += 1
+    if iterations > maxIterations:
+      raiseParseError("Brace expression parsing exceeded maximum iterations",
+          p.peek().line, p.peek().col)
+    let tok = p.peek()
+    # A ``${...}`` closes on the line it opens (no in-tree recipe or manifest
+    # spans one), so name the line break rather than the brace that goes
+    # missing further down.
+    if tok.kind == tkNewline:
+      raiseParseError("Unterminated ${...} expression: it must close with '}' " &
+          "before the end of the line", tok.line, tok.col)
+    if tok.kind == tkEof:
+      raiseParseError("Unterminated ${...} expression: it must close with '}' " &
+          "before the end of the file", tok.line, tok.col)
+    if tok.kind == tkLBrace:
+      inc depth
+    elif tok.kind == tkRBrace:
+      if depth == 0:
+        return
+      dec depth
+    # Adjacency is kept where the source had whitespace, so the text is a copy
+    # of what was written: `${spawn("a", "b")}` keeps its space, `x.y()` does
+    # not gain one.
+    if result.len > 0 and tok.spaceBefore:
+      result.add ' '
+    result.add(tokenSource(tok))
+    discard p.advance()
+
+proc parseBraceExpression(p: var Parser): string =
+  ## Consume a whole ``${...}`` expression as one value.
+  discard p.advance() # $
+  discard p.advance() # {
+  result = "${" & p.parseBraceBody()
+  discard p.expect(tkRBrace)
+  result.add("}")
+
+proc addPart(parts: var seq[string], tok: Token, text: string,
+    adjacent: bool) =
+  ## Append one piece of text to a value or expression, with a single space
+  ## where the source separated it from the piece before it. ``adjacent`` keeps
+  ## only the source's own spacing, so `hello${name}!` stays one word, while
+  ## without it the pieces are joined as words.
+  if parts.len > 0 and (not adjacent or tok.spaceBefore):
+    parts.add " "
+  parts.add text
+
+proc parseValueText(p: var Parser): string =
+  ## The value written after `key:` and the text of a list item: the rest of
+  ## the line. A quoted string contributes its value without the quotes, a
+  ## `${...}` reference its source text for whoever resolves it, and the runs
+  ## of whitespace between tokens collapse to one space, so `- this is a test`
+  ## is one item and `- $dep` a reference instead of an empty item.
+  var parts: seq[string] = @[]
+  var iterations = 0
+  while true:
+    iterations += 1
+    if iterations > maxIterations:
+      raiseParseError("Value parsing exceeded maximum iterations - possible infinite loop",
+          p.peek().line, p.peek().col)
+    let tok = p.peek()
+    case tok.kind
+    of tkNewline, tkComment, tkRBrace, tkEof:
+      break
+    of tkString:
+      parts.addPart(tok, tok.value, adjacent = true)
+      discard p.advance()
+    of tkRegexString:
+      parts.addPart(tok, "e\"" & tok.value & "\"", adjacent = true)
+      discard p.advance()
+    of tkDollar:
+      if p.peek(1).kind == tkLBrace:
+        parts.addPart(tok, p.parseBraceExpression(), adjacent = true)
+      else:
+        parts.addPart(tok, tok.value, adjacent = true)
+        discard p.advance()
+    else:
+      parts.addPart(tok, tokenSource(tok), adjacent = true)
+      discard p.advance()
+
+  result = parts.join("").strip()
+
+proc parseExpression(p: var Parser, adjacent = false): string =
+  ## Read the expression text of a statement argument: variable references,
+  ## quoted strings and the operators of a condition. Every `${...}` is taken as
+  ## one expression (`${spawn("x")}`, `${v[${i}]}` included), read as source so
+  ## the runtime sees the call exactly as written.
+  ##
+  ## With ``adjacent`` the pieces keep the source's own spacing, which print,
+  ## cd, content and conditions need (`hello${name}!` is one word). Without it
+  ## the pieces are joined as words: that is what a function call's single
+  ## argument is.
   var parts: seq[string] = @[]
   var iterations = 0
 
@@ -254,84 +409,37 @@ proc parseExpression(p: var Parser): string =
     let tok = p.peek()
     case tok.kind
     of tkIdentifier, tkNumber:
-      parts.add(tok.value)
+      parts.addPart(tok, tok.value, adjacent)
       discard p.advance()
     of tkDollar:
-      discard p.advance()
-      if p.peek().kind == tkLBrace:
-        discard p.advance() # Skip {
-
-        var baseExpr = ""
-        # Check for exec command
-        if p.peek().kind == tkExec:
-          discard p.advance()
-          baseExpr = "exec"
-          if p.peek().kind == tkLParen:
-            baseExpr.add("(")
-            discard p.advance()
-            baseExpr.add("\"" & p.parseString() & "\"")
-            discard p.expect(tkRParen)
-            baseExpr.add(")")
-        else:
-          let varName = p.expect(tkIdentifier).value
-          baseExpr = varName
-
-        # Check for manipulation
-        if p.peek().kind == tkDot or p.peek().kind == tkLBracket:
-          # Store as valid variable expression
-          parts.add("${" & baseExpr)
-          var manipIterations = 0
-          while p.peek().kind != tkRBrace and p.peek().kind != tkEof:
-            manipIterations += 1
-            if manipIterations > maxIterations:
-              raiseParseError("Variable manipulation parsing exceeded maximum iterations",
-                  p.peek().line, p.peek().col)
-            parts.add(p.advance().value)
-        else:
-          parts.add("${" & baseExpr)
-        discard p.expect(tkRBrace)
-        parts.add("}")
+      if p.peek(1).kind == tkLBrace:
+        parts.addPart(tok, p.parseBraceExpression(), adjacent)
       else:
+        discard p.advance()
         let varName = p.expect(tkIdentifier).value
-        parts.add("$" & varName)
+        parts.addPart(tok, "$" & varName, adjacent)
     of tkString:
-      parts.add("\"" & escapeStringForOutput(tok.value) & "\"")
+      parts.addPart(tok, "\"" & escapeStringForOutput(tok.value) & "\"", adjacent)
       discard p.advance()
     of tkRegexString:
       # Regex string e"pattern" - preserve with special marker
-      parts.add("e\"" & escapeStringForOutput(tok.value) & "\"")
+      parts.addPart(tok, "e\"" & escapeStringForOutput(tok.value) & "\"", adjacent)
       discard p.advance()
     of tkEquals, tkLBrace, tkRBrace:
       # Stop at these delimiters
       break
-    of tkNotEquals:
-      # Include != operator in expression
-      parts.add(tok.value)
-      discard p.advance()
-    of tkDoubleEquals:
-      # Include == operator in expression
-      parts.add(tok.value)
-      discard p.advance()
-    of tkRegexMatch:
-      # Include =~ operator in expression
-      parts.add(tok.value)
-      discard p.advance()
-    of tkOr:
-      # Include || operator in expression
-      parts.add(tok.value)
-      discard p.advance()
-    of tkAnd:
-      # Include && operator in expression
-      parts.add(tok.value)
+    of tkNotEquals, tkDoubleEquals, tkRegexMatch, tkOr, tkAnd, tkBang:
+      # Operators belong to the expression as written.
+      parts.addPart(tok, tok.value, adjacent)
       discard p.advance()
     of tkDot, tkLParen, tkRParen, tkLBracket, tkRBracket:
       # Allow method chaining, function calls, and bracket access in expressions
-      parts.add(tok.value)
+      parts.addPart(tok, tok.value, adjacent)
       discard p.advance()
     else:
       break
 
-  return parts.join(" ").strip()
+  return parts.join("").strip()
 
 proc parseAssignmentValue(p: var Parser): string =
   ## Parse a single assignment value for env/local/global.
@@ -348,7 +456,7 @@ proc parseAssignmentValue(p: var Parser): string =
 
     let tok = p.peek()
     case tok.kind
-    of tkNewline, tkRBrace, tkEof:
+    of tkNewline, tkComment, tkRBrace, tkEof:
       break
     of tkString:
       parts.add("\"" & escapeStringForOutput(tok.value) & "\"")
@@ -356,6 +464,13 @@ proc parseAssignmentValue(p: var Parser): string =
     of tkRegexString:
       parts.add("e\"" & escapeStringForOutput(tok.value) & "\"")
       discard p.advance()
+    of tkDollar:
+      # ``${...}`` is one value, and its ``}`` is not the end of the block.
+      if p.peek(1).kind == tkLBrace:
+        parts.add(p.parseBraceExpression())
+      else:
+        parts.add(tok.value)
+        discard p.advance()
     else:
       parts.add(tok.value)
       discard p.advance()
@@ -363,8 +478,10 @@ proc parseAssignmentValue(p: var Parser): string =
   return parts.join("").strip()
 
 proc parseCondition(p: var Parser): string =
-  ## Parse a condition expression for if statements
-  ## Handles ||, &&, ==, !=, =~, and regex strings e"pattern"
+  ## Read the condition of an if statement, keeping the source's own spacing
+  ## (kongue(5), CONDITION OPERATORS). Each `${...}` is one expression, read as
+  ## source so `${spawn("x")}.exit()` or `${exec("x").output()}` reach the
+  ## runtime exactly as written.
   var parts: seq[string] = @[]
   var iterations = 0
 
@@ -377,83 +494,54 @@ proc parseCondition(p: var Parser): string =
     let tok = p.peek()
     case tok.kind
     of tkIdentifier, tkNumber:
-      parts.add(tok.value)
+      parts.addPart(tok, tok.value, adjacent = true)
       discard p.advance()
     of tkDollar:
-      discard p.advance()
-      if p.peek().kind == tkLBrace:
-        discard p.advance() # Skip {
-        var baseExpr = ""
-        if p.peek().kind == tkExec:
-          discard p.advance()
-          baseExpr = "exec"
-          if p.peek().kind == tkLParen:
-            baseExpr.add("(")
-            discard p.advance()
-            baseExpr.add("\"" & p.parseString() & "\"")
-            discard p.expect(tkRParen)
-            baseExpr.add(")")
-        else:
-          let varName = p.expect(tkIdentifier).value
-          baseExpr = varName
-
-        if p.peek().kind == tkDot or p.peek().kind == tkLBracket:
-          parts.add("${" & baseExpr)
-          var manipIterations = 0
-          while p.peek().kind != tkRBrace and p.peek().kind != tkEof:
-            manipIterations += 1
-            if manipIterations > maxIterations:
-              raiseParseError("Variable manipulation parsing exceeded maximum iterations",
-                  p.peek().line, p.peek().col)
-            parts.add(p.advance().value)
-        else:
-          parts.add("${" & baseExpr)
-        discard p.expect(tkRBrace)
-        parts.add("}")
+      if p.peek(1).kind == tkLBrace:
+        parts.addPart(tok, p.parseBraceExpression(), adjacent = true)
       else:
+        discard p.advance()
         let varName = p.expect(tkIdentifier).value
-        parts.add("$" & varName)
+        parts.addPart(tok, "$" & varName, adjacent = true)
     of tkString:
-      parts.add("\"" & escapeStringForOutput(tok.value) & "\"")
+      parts.addPart(tok, "\"" & escapeStringForOutput(tok.value) & "\"",
+          adjacent = true)
       discard p.advance()
     of tkRegexString:
       # Regex string e"pattern"
-      parts.add("e\"" & escapeStringForOutput(tok.value) & "\"")
+      parts.addPart(tok, "e\"" & escapeStringForOutput(tok.value) & "\"",
+          adjacent = true)
       discard p.advance()
-    of tkDoubleEquals:
-      parts.add("==")
-      discard p.advance()
-    of tkNotEquals:
-      parts.add("!=")
-      discard p.advance()
-    of tkRegexMatch:
-      parts.add("=~")
-      discard p.advance()
-    of tkOr:
-      parts.add("||")
-      discard p.advance()
-    of tkAnd:
-      parts.add("&&")
+    of tkDoubleEquals, tkNotEquals, tkRegexMatch, tkOr, tkAnd, tkBang:
+      parts.addPart(tok, tok.value, adjacent = true)
       discard p.advance()
     of tkLBrace, tkRBrace, tkNewline, tkEof:
       # End of condition
       break
     of tkDot, tkLParen, tkRParen, tkLBracket, tkRBracket:
-      parts.add(tok.value)
+      parts.addPart(tok, tok.value, adjacent = true)
       discard p.advance()
     else:
       break
 
-  return parts.join(" ").strip()
+  return parts.join("").strip()
 
-proc parseMacroArgValue(p: var Parser): string =
-  ## Parse a macro argument value after =
+proc parseMacroArgValue(p: var Parser, requireAdjacentStart = false): string =
+  ## Parse one macro argument: the tokens written next to each other.
   ## Handles paths like /usr/share/man, variables like $var, and quoted strings
-  ## Reads until whitespace, newline, or next -- flag
+  ##
+  ## A value is one shell word, so it ends at the first token that is separated
+  ## from the previous one by whitespace (``spaceBefore``). Only adjacency joins
+  ## tokens: ``-Dprefix=/usr${suffix}`` is one word, ``-Dadmin_group=wheel
+  ## ${extraArgs}`` is two.
+  ##
+  ## ``requireAdjacentStart`` is for the text after ``--flag=``, where the value
+  ## must also start right after the ``=`` so ``-Ddocumentation=
+  ## --wrap-mode=nodownload`` keeps an empty value.
   var parts: seq[string] = @[]
   var iterations = 0
 
-  while p.peek().kind notin {tkNewline, tkRBrace, tkEof}:
+  while p.peek().kind notin {tkNewline, tkComment, tkRBrace, tkEof}:
     iterations += 1
     if iterations > maxIterations:
       raiseParseError("Macro argument value parsing exceeded maximum iterations",
@@ -461,11 +549,9 @@ proc parseMacroArgValue(p: var Parser): string =
 
     let tok = p.peek()
 
-    # Stop if we hit the next --flag or -flag (single dash followed by identifier)
-    if tok.kind == tkDash:
-      let next = p.peek(1)
-      if next.kind == tkDash or next.kind == tkIdentifier:
-        break
+    # Whitespace separates arguments: the next token starts a new one.
+    if tok.spaceBefore and (parts.len > 0 or requireAdjacentStart):
+      break
 
     # Handle different token types
     case tok.kind
@@ -480,19 +566,8 @@ proc parseMacroArgValue(p: var Parser): string =
       discard p.advance()
       if p.peek().kind == tkLBrace:
         discard p.advance() # Skip {
-        var varExpr = "${"
-        var braceDepth = 1
-        while braceDepth > 0 and p.peek().kind != tkEof:
-          if p.peek().kind == tkLBrace:
-            braceDepth += 1
-          elif p.peek().kind == tkRBrace:
-            braceDepth -= 1
-            if braceDepth == 0:
-              discard p.advance()
-              break
-          varExpr.add(p.advance().value)
-        varExpr.add("}")
-        parts.add(varExpr)
+        parts.add("${" & p.parseBraceBody() & "}")
+        discard p.expect(tkRBrace)
       else:
         let varName = p.expect(tkIdentifier).value
         parts.add("$" & varName)
@@ -528,42 +603,24 @@ proc parseSingleTokenOrVar(p: var Parser): string =
     discard p.advance()
     return tok.value
   of tkDollar:
-    discard p.advance()
-    if p.peek().kind == tkLBrace:
-      discard p.advance() # Skip {
-
-      var baseExpr = ""
-      if p.peek().kind == tkExec:
-        discard p.advance()
-        baseExpr = "exec"
-        if p.peek().kind == tkLParen:
-          baseExpr.add("(")
-          discard p.advance()
-          baseExpr.add("\"" & p.parseString() & "\"")
-          discard p.expect(tkRParen)
-          baseExpr.add(")")
-      else:
-        baseExpr = p.expect(tkIdentifier).value
-
-      # Check for manipulation
-      var res = "${" & baseExpr
-      if p.peek().kind == tkDot or p.peek().kind == tkLBracket:
-        var iterations = 0
-        while p.peek().kind != tkRBrace and p.peek().kind != tkEof:
-          iterations += 1
-          if iterations > maxIterations:
-            raiseParseError("Variable manipulation exceeded maximum iterations",
-                p.peek().line, p.peek().col)
-          res.add(p.advance().value)
-      discard p.expect(tkRBrace)
-      res.add("}")
-      return res
+    if p.peek(1).kind == tkLBrace:
+      # One `${...}` expression, kept as the source wrote it.
+      return p.parseBraceExpression()
     else:
+      discard p.advance()
       let varName = p.expect(tkIdentifier).value
       return "$" & varName
   else:
     raiseParseError("Expected string, identifier or variable, got " &
         $tok.kind & " '" & tok.value & "'", tok.line, tok.col)
+
+proc rejectArguments(p: var Parser, keyword: string) =
+  ## `continue` and `break` take nothing: a trailing word would become a
+  ## statement of its own, so it is an error instead.
+  let tok = p.peek()
+  if tok.kind notin {tkNewline, tkComment, tkRBrace, tkEof}:
+    raiseParseError(keyword & " takes no arguments, but " & $tok.kind & " '" &
+        tok.value & "' follows it", tok.line, tok.col)
 
 # Forward declaration for mutual recursion
 proc parseStatement*(p: var Parser): AstNode
@@ -589,7 +646,7 @@ proc parseMacroStatement(p: var Parser, line: int): AstNode =
   # Parse macro arguments until newline or }
   # Supports: positional args, variable refs (${var}), -flag and --flag style args
   var argCount = 0
-  while p.peek().kind notin {tkNewline, tkRBrace, tkEof}:
+  while p.peek().kind notin {tkNewline, tkComment, tkRBrace, tkEof}:
     argCount += 1
     if argCount > maxArgs:
       raiseParseError("Macro exceeded maximum arguments", p.peek().line, p.peek().col)
@@ -604,7 +661,7 @@ proc parseMacroStatement(p: var Parser, line: int): AstNode =
       var argValue = argName
       if p.peek().kind == tkEquals:
         discard p.advance()
-        argValue = argName & "=" & p.parseMacroArgValue()
+        argValue = argName & "=" & p.parseMacroArgValue(requireAdjacentStart = true)
       args.add("--" & argValue)
     # Handle -flag and -flag=value or -flagVALUE style arguments (single dash)
     elif currentTok.kind == tkDash:
@@ -638,7 +695,7 @@ proc parseIfStatement(p: var Parser, line: int): AstNode =
   discard p.expect(tkRBrace)
 
   var elseBranch: seq[AstNode] = @[]
-  p.skipNewlines()
+  p.skipCommentsAndNewlines()
   if p.peek().kind == tkElse:
     discard p.advance()
     discard p.expect(tkLBrace)
@@ -687,7 +744,7 @@ proc parseFuncCallStatement(p: var Parser, name: string, line: int): AstNode =
   ## Parse a function call: funcname arg1 arg2
   var args: seq[string] = @[]
   var argCount = 0
-  while p.peek().kind notin {tkNewline, tkRBrace, tkEof}:
+  while p.peek().kind notin {tkNewline, tkComment, tkRBrace, tkEof}:
     argCount += 1
     if argCount > maxArgs:
       raiseParseError("Function call exceeded maximum arguments - possible parse error at token: " &
@@ -701,7 +758,7 @@ proc parseFuncCallStatement(p: var Parser, name: string, line: int): AstNode =
       discard p.advance()
       var value = ""
       var braces = 0
-      while p.peek().kind notin {tkNewline, tkEof} and not p.peek().spaceBefore:
+      while p.peek().kind notin {tkNewline, tkComment, tkEof} and not p.peek().spaceBefore:
         let tok = p.peek()
         if tok.kind == tkRBrace:
           if braces == 0: break
@@ -728,7 +785,7 @@ proc parseObjectDeclaration(p: var Parser, line: int): AstNode =
   discard p.advance() # Skip 'object' keyword
   let objectName = p.expect(tkIdentifier).value
   discard p.expect(tkLBrace)
-  p.skipNewlines()
+  p.skipCommentsAndNewlines()
 
   var properties: seq[tuple[key: string, value: string]] = @[]
 
@@ -736,9 +793,9 @@ proc parseObjectDeclaration(p: var Parser, line: int): AstNode =
     # Parse key: value pair
     let key = p.expect(tkIdentifier).value
     discard p.expect(tkColon)
-    let value = p.parseStringValue()
+    let value = p.parseValueText()
     properties.add((key: key, value: value))
-    p.skipNewlines()
+    p.skipCommentsAndNewlines()
 
   discard p.expect(tkRBrace)
   return newObjectNode(objectName, properties, line)
@@ -770,11 +827,11 @@ proc parseStatement*(p: var Parser): AstNode =
 
   of tkPrint, tkEcho:
     discard p.advance()
-    return newPrintNode(p.parseExpression(), tok.line)
+    return newPrintNode(p.parseExpression(adjacent = true), tok.line)
 
   of tkCd:
     discard p.advance()
-    return newCdNode(p.parseExpression(), tok.line)
+    return newCdNode(p.parseExpression(adjacent = true), tok.line)
 
   of tkEnv:
     discard p.advance()
@@ -797,12 +854,12 @@ proc parseStatement*(p: var Parser): AstNode =
   of tkWrite:
     discard p.advance()
     let path = p.parseSingleTokenOrVar()
-    return newWriteNode(path, p.parseExpression(), tok.line)
+    return newWriteNode(path, p.parseExpression(adjacent = true), tok.line)
 
   of tkAppend:
     discard p.advance()
     let path = p.parseSingleTokenOrVar()
-    return newAppendNode(path, p.parseExpression(), tok.line)
+    return newAppendNode(path, p.parseExpression(adjacent = true), tok.line)
 
   of tkIf:
     discard p.advance()
@@ -814,10 +871,12 @@ proc parseStatement*(p: var Parser): AstNode =
 
   of tkContinue:
     discard p.advance()
+    p.rejectArguments("continue")
     return newContinueNode(tok.line)
 
   of tkBreak:
     discard p.advance()
+    p.rejectArguments("break")
     return newBreakNode(tok.line)
 
   of tkObject:
@@ -835,9 +894,18 @@ proc parseStatement*(p: var Parser): AstNode =
 
 proc parseFunctionBody(p: var Parser): seq[AstNode] =
   ## Parse a function body (statements between { })
+  ##
+  ## The `}` that closes it stands on a line of its own. Without that rule a `}`
+  ## written after a statement ends the body there and the statements below it
+  ## quietly stop belonging to the function.
   discard p.expect(tkLBrace)
   p.skipNewlines()
   result = p.parseStatementBlock("Function body")
+  if p.pos > 0 and p.peek().kind == tkRBrace and
+      p.tokens[p.pos - 1].kind notin {tkNewline, tkLBrace}:
+    let close = p.peek()
+    raiseParseError("a function body must close with '}' on a line of its own; " &
+        "the '}' after a statement ends the body here", close.line, close.col)
   discard p.expect(tkRBrace)
 
 proc parseFunction*(p: var Parser, isCustom: bool = false): AstNode =
@@ -908,6 +976,7 @@ proc parse*(p: var Parser): ParsedScript =
   result.customFuncs = @[]
 
   var iterations = 0
+  var warnedStray = false
 
   debug "parse: starting variable declarations"
   # Parse variable declarations (header)
@@ -932,6 +1001,7 @@ proc parse*(p: var Parser): ParsedScript =
     elif p.peek().kind == tkEof:
       break
     else:
+      warnStrayText(p.peek(), "a header field or function block", warnedStray)
       discard p.advance()
 
   debug "parse: finished variable declarations, parsed "&(
@@ -953,14 +1023,18 @@ proc parse*(p: var Parser): ParsedScript =
       debug "parse: parsing function '"&p.peek().value&"'"
       result.functions.add(p.parseFunction(isCustom = false))
     elif p.strict:
-      # Ordinary Kongue skips stray top-level text; manifest mode must not
-      # silently drop it (kongue(5), MANIFEST MODE).
+      # Manifest mode rejects stray top-level text (kongue(5), MANIFEST MODE);
+      # ordinary Kongue only warns about it.
       let tok = p.peek()
       if p.isVariableDeclarationStart():
         raiseParseError("header fields must precede the first function block",
           tok.line, tok.col)
       raiseParseError("unexpected text outside a function block", tok.line, tok.col)
     else:
+      # Ordinary Kongue tolerates text outside a function block, but not
+      # silently: a block that ended early (an unclosed `${...}`, a stray `}`)
+      # leaves its remaining statements here.
+      warnStrayText(p.peek(), "a function block", warnedStray)
       discard p.advance()
     p.skipCommentsAndNewlines()
 

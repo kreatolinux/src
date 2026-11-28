@@ -1,7 +1,8 @@
 ## ISO assembly without mounts, loop devices, host package installs, or host kernels.
 ## The command runner is injected so failure cleanup is testable without root.
 import std/[os, strutils, parsecfg, times]
-import bootconfig, isokernel, isoworkspace
+import bootconfig, isokernel, isoworkspace, isotrim
+import ../../common/logging
 
 type
   IsoOptions* = object
@@ -12,6 +13,9 @@ type
     imageSizeMiB*: int
     name*: string
     initramfsGenerator*: InitramfsGenerator
+    trim*: TrimPolicy
+      ## Trim policy for the staged copy plus squashfs compression settings;
+      ## the default (empty) policy keeps the rootfs and gzip compression.
   IsoRunner* = proc(exe: string, args: seq[string]) {.closure.}
 
 const isoTemplateLabel* = "ISOIMAGE"
@@ -68,6 +72,8 @@ proc validateIsoOptions*(options: IsoOptions) =
       raise newException(ValueError, "Output must be outside the input rootfs")
   if options.imageSizeMiB < 0:
     raise newException(ValueError, "imageSizeMiB must be zero (automatic) or positive")
+  validateSquashfs(options.trim.squashfsCompression,
+      options.trim.squashfsBlockSize, options.trim.squashfsCompressionLevel)
   if options.name.len > 0:
     if options.name in [".", ".."] or options.name[0] == '.':
       raise newException(ValueError, "ISO name must be a visible filename")
@@ -151,8 +157,16 @@ proc assembleIso*(options: IsoOptions, run: IsoRunner,
   var metadata = newConfig()
   let releasePath = resolveRootfsPath(staged, "/etc/kreato-release")
   if fileExists(releasePath): metadata = loadConfig(releasePath)
-  prepareLiveRootfs(staged, options.resources,
+  let fragments = prepareLiveRootfs(staged, options.resources,
       metadata.getSectionValue("Core", "init"), options.init)
+  if fragments.len > 0:
+    info "Live overlay fragments: " & fragments.join(", ")
+  if not options.trim.isEmpty:
+    # Only the private staged copy is trimmed; the input rootfs is untouched.
+    info "Trimming staged rootfs with policy '" & options.trim.name & "'"
+    let stats = applyTrim(staged, options.trim, run, checkCancelled)
+    info "Trim: " & stats.summary
+  if checkCancelled != nil: checkCancelled()
   let kernel = selectKernel(staged, options.kernelVersion, options.kernelImage)
   let date = fileSlug(metadata.getSectionValue("General", "dateBuilt"),
       getDateStr())
@@ -187,10 +201,13 @@ proc assembleIso*(options: IsoOptions, run: IsoRunner,
   if not fileExists(imageTree / "boot/initramfs.img"):
     raise newException(IOError, "No initramfs was generated")
 
+  let squashArgs = squashfsArgs(options.trim.squashfsCompression,
+      options.trim.squashfsBlockSize, options.trim.squashfsCompressionLevel)
   if options.initramfsGenerator == igKickoff:
     # No ext4 layer: the staged rootfs is squashfs'd directly, and the init
     # loop-mounts it. One filesystem, one mount, no dm-snapshot.
-    run("mksquashfs", @[staged, imageTree / "LiveOS/rootfs.squashfs", "-noappend"])
+    run("mksquashfs", @[staged, imageTree / "LiveOS/rootfs.squashfs",
+        "-noappend"] & squashArgs)
   else:
     let size = if options.imageSizeMiB > 0: int64(options.imageSizeMiB)
                else: rootfsImageSizeMiB(staged)
@@ -200,7 +217,8 @@ proc assembleIso*(options: IsoOptions, run: IsoRunner,
     # so data/metadata are complete before the image is compressed.
     run("mkfs.ext4", @["-F", "-q", "-m", "0", "-E",
         "lazy_itable_init=0,lazy_journal_init=0", "-d", staged, image])
-    run("mksquashfs", @[squash, imageTree / "LiveOS/squashfs.img", "-noappend"])
+    run("mksquashfs", @[squash, imageTree / "LiveOS/squashfs.img",
+        "-noappend"] & squashArgs)
   writeFile(imageTree / "boot/grub/grub.cfg", grubText)
   let stagedIso = workspace.path / "result.iso"
   run("grub-mkrescue", @["-o", stagedIso, imageTree, "-volid", isoTemplateLabel])

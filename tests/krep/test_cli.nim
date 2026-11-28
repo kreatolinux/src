@@ -60,6 +60,31 @@ proc expectFailure(work: string, args: openArray[string]): CommandResult =
 const canonicalRunfile = "name: demo\nversion: 1.2.3\nrelease: 1\n" &
                         "description: \"CLI fixture\"\n"
 
+const archRunfile = canonicalRunfile & """
+sources:
+  - "common-patch"
+sha256sum:
+  - "common-sum"
+sources_aarch64:
+  - "arm-tarball"
+sha256sum_aarch64:
+  - "arm-sum"
+sources_x86_64:
+  - "x86-tarball"
+sha256sum_x86_64:
+  - "x86-sum"
+depends:
+  - "glib"
+depends_aarch64:
+  - "arm-dep"
+build_depends_x86_64:
+  - "x86-build-dep"
+depends_aarch64_linux_gnu_glibc:
+  - "aarch64-linux-gnu-linux-headers"
+depends_demo:
+  - "demo-subpackage-dep"
+"""
+
 proc packageFixture(repo: string, name = "demo", filename = "run3"): string =
   result = repo / name
   createDir(result)
@@ -232,6 +257,264 @@ suite "krep native CLI (offline)":
     let response = expectExit(work, ["lint", "--path=" & pkg], 1)
     for field in ["name", "version", "release"]:
       check "missing required variable: " & field in response.output
+
+  test "lint accepts a correct per-architecture recipe":
+    let pkg = packageFixture(work / "repo")
+    writeFile(pkg / "run3", archRunfile)
+    let response = expectExit(work, ["lint", "--path=" & pkg / "run3"], 0)
+    check "No issues found" in response.output
+    # A qualifier that is a sub-package name is not an architecture attempt.
+    check "unknown architecture" notin response.output
+
+  test "lint rejects a per-architecture checksum list of the wrong length":
+    let pkg = packageFixture(work / "repo")
+    # One source, two sums: the lists of a group must line up.
+    writeFile(pkg / "run3", archRunfile.replace(
+        "sha256sum_aarch64:\n  - \"arm-sum\"\n",
+        "sha256sum_aarch64:\n  - \"arm-sum\"\n  - \"extra-sum\"\n"))
+    let response = expectExit(work, ["lint", "--path=" & pkg / "run3"], 1)
+    check "sha256sum_aarch64 has 2 entries but sources_aarch64 has 1" in
+        response.output
+
+  test "lint warns about an unknown architecture qualifier":
+    let pkg = packageFixture(work / "repo")
+    writeFile(pkg / "run3", archRunfile & """
+sources_mips64:
+  - "mips-tarball"
+sha256sum_mips64:
+  - "mips-sum"
+depends_mips64:
+  - "mips-dep"
+""")
+    # Warnings alone keep the exit code at zero.
+    let response = expectExit(work, ["lint", "--path=" & pkg / "run3"], 0)
+    for key in ["sources_mips64", "sha256sum_mips64", "depends_mips64"]:
+      check "unknown architecture 'mips64' in " & key in response.output
+    check "3 warning(s)" in response.output
+    # The sub-package qualifiers in archRunfile are not architecture attempts:
+    # a multi-token name (`aarch64_linux_gnu_glibc`) and `depends_demo`.
+    check "linux_gnu_glibc" notin response.output
+    check "depends_demo" notin response.output
+
+  test "lint warns about a stray arch checksum list and duplicate arch groups":
+    let pkg = packageFixture(work / "repo")
+    writeFile(pkg / "run3", canonicalRunfile & """
+sources:
+  - "common-patch"
+sha256sum:
+  - "common-sum"
+sha256sum_aarch64:
+  - "arm-sum"
+""")
+    let stray = expectExit(work, ["lint", "--path=" & pkg / "run3"], 0)
+    check "sha256sum_aarch64 has no matching sources_aarch64 list" in stray.output
+
+    # `arm64` and `aarch64` are the same architecture, so only one group can
+    # ever be selected: an error, not a warning.
+    writeFile(pkg / "run3", canonicalRunfile & """
+sources_aarch64:
+  - "arm-tarball"
+sha256sum_aarch64:
+  - "arm-sum"
+sources_arm64:
+  - "arm-tarball-2"
+sha256sum_arm64:
+  - "arm-sum-2"
+""")
+    let duplicate = expectExit(work, ["lint", "--path=" & pkg / "run3"], 1)
+    check "duplicate source group for architecture 'aarch64'" in duplicate.output
+
+  test "lint flags a group with no checksums even when another group has them":
+    let pkg = packageFixture(work / "repo")
+    # The global "sources defined but no checksums" warning cannot see this: the
+    # common list has sums, the arch group does not.
+    writeFile(pkg / "run3", canonicalRunfile & """
+sources:
+  - "common-patch"
+sha256sum:
+  - "common-sum"
+sources_aarch64:
+  - "arm-tarball"
+""")
+    let response = expectExit(work, ["lint", "--path=" & pkg / "run3"], 0)
+    check "sources_aarch64 has no checksums" in response.output
+    check "sources defined but no checksums" notin response.output
+
+  test "lint accepts a sub-package whose name matches neither name nor directory":
+    # The `src` recipe in the real repository: directory `src`, `name: "src"`,
+    # but `depends_kpkg:` addresses the `kpkg` sub-package it implements with
+    # `package_kpkg {}`, so lint must not warn.
+    let pkg = packageFixture(work / "repo", "src")
+    writeFile(pkg / "run3", """name: "src"
+version: "8.0.0"
+release: "1"
+description: "CLI fixture"
+sources:
+  - "src-tarball"
+sha256sum:
+  - "src-sum"
+depends:
+  - "libarchive"
+depends_kpkg:
+  - "bubblewrap"
+depends_jumpstart:
+  - "jimtcl"
+
+package {
+}
+
+func build_kpkg {
+  exec "true"
+}
+
+package_kpkg {
+  exec "true"
+}
+
+func build_jumpstart {
+  exec "true"
+}
+
+package_jumpstart {
+  exec "true"
+}
+""")
+    let response = expectExit(work, ["lint", "--path=" & pkg / "run3"], 0)
+    check "No issues found" in response.output
+    check "unknown architecture" notin response.output
+    # The directory form must agree with the bare file form.
+    let byDir = expectExit(work, ["lint", "--path=" & pkg], 0)
+    check "unknown architecture" notin byDir.output
+
+  test "lint still warns for a genuinely unknown single-token qualifier":
+    # The sub-package allowances must not swallow a typo: `mips64` names no
+    # architecture, package or sub-package of this recipe.
+    let pkg = packageFixture(work / "repo", "src")
+    writeFile(pkg / "run3", """name: "src"
+version: "8.0.0"
+release: "1"
+description: "CLI fixture"
+sources:
+  - "src-tarball"
+sha256sum:
+  - "src-sum"
+depends:
+  - "libarchive"
+depends_kpkg:
+  - "bubblewrap"
+depends_mips64:
+  - "mips-dep"
+
+package {
+}
+
+package_kpkg {
+  exec "true"
+}
+""")
+    let response = expectExit(work, ["lint", "--path=" & pkg / "run3"], 0)
+    check "unknown architecture 'mips64' in depends_mips64" in response.output
+    check "depends_kpkg" notin response.output
+    check "1 warning(s)" in response.output
+
+  test "lint rejects two checksum families in one source group":
+    let pkg = packageFixture(work / "repo")
+    writeFile(pkg / "run3", archRunfile & """
+b2sum_aarch64:
+  - "arm-b2"
+""")
+    let response = expectExit(work, ["lint", "--path=" & pkg / "run3"], 1)
+    check "declares more than one checksum family" in response.output
+    check "sha256sum_aarch64" in response.output
+    check "b2sum_aarch64" in response.output
+
+  test "fmt orders arch lists after their common counterpart and is idempotent":
+    let pkg = packageFixture(work / "repo")
+    let path = pkg / "run3"
+    # Deliberately scrambled, and with the space-qualifier spelling that
+    # `krep fmt` canonicalizes.
+    writeFile(path, """
+description: "CLI fixture"
+backup:
+  - "/etc/demo-conf"
+sources_x86_64:
+  - "x86-tarball"
+sources:
+  - "common-patch"
+sha256sum_x86_64:
+  - "x86-sum"
+sha256sum:
+  - "common-sum"
+sources aarch64:
+  - "arm-tarball"
+sha256sum aarch64:
+  - "arm-sum"
+depends:
+  - "glib"
+depends_demo:
+  - "subpkg-dep"
+release: "1"
+version: "1"
+name: "demo"
+""")
+    discard expectExit(work, ["fmt", "--path=" & path], 0)
+    let formatted = readFile(path)
+    check formatted == """name: demo
+version: 1
+release: 1
+description: "CLI fixture"
+sources:
+  - common-patch
+sources_aarch64:
+  - arm-tarball
+sources_x86_64:
+  - x86-tarball
+sha256sum:
+  - common-sum
+sha256sum_aarch64:
+  - arm-sum
+sha256sum_x86_64:
+  - x86-sum
+depends:
+  - glib
+backup:
+  - /etc/demo-conf
+depends_demo:
+  - subpkg-dep
+"""
+    # A second pass must not change a single byte.
+    discard expectExit(work, ["fmt", "--path=" & path, "--check"], 0)
+    discard expectExit(work, ["fmt", "--path=" & path], 0)
+    check readFile(path) == formatted
+    # The formatted recipe is still a valid per-architecture recipe.
+    discard expectExit(work, ["lint", "--path=" & path], 0)
+
+  test "fmt re-quotes an exec command, keeps the comments, and is stable":
+    let pkg = packageFixture(work / "repo")
+    let path = pkg / "run3"
+    writeFile(path, """name: "demo"
+version: "1.2.3"
+release: "1"
+description: "CLI fixture"
+# one job: the sandbox has two cores and make oversubscribes them
+build {
+  exec "mkdir -p $ROOT/x && make -j1"
+  print "built $version"
+}
+""")
+    discard expectExit(work, ["fmt", "--path=" & path], 0)
+    let formatted = readFile(path)
+    # `exec` takes a quoted command; the AST holds it unquoted, so the writer
+    # must put the quotes back or the rest of the command becomes statements.
+    check "  exec \"mkdir -p $ROOT/x && make -j1\"\n" in formatted
+    check "# one job: the sandbox has two cores and make oversubscribes them\n" in
+      formatted
+    # `print` keeps its literal: the runtime decodes it.
+    check "  print \"built $version\"\n" in formatted
+    # A second pass is a no-op, and the result is still a valid recipe.
+    discard expectExit(work, ["fmt", "--path=" & path, "--check"], 0)
+    check readFile(path) == formatted
+    discard expectExit(work, ["lint", "--path=" & path], 0)
 
   test "convert rejects unsupported versions without changing input":
     let path = work / "run"

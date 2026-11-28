@@ -176,24 +176,44 @@ proc applyIndex*(value: VarValue, indexExpr: string): VarValue =
         except ValueError:
             raise newException(ValueError, "Index must be an integer")
 
+type
+    VarManipOpKind* = enum
+        vmMethod, vmIndex
+
+    VarManipOp* = object
+        case kind*: VarManipOpKind
+        of vmMethod:
+            methodCall*: VarManipMethod
+        of vmIndex:
+            indexExpr*: string
+
+proc newMethodOp*(methodCall: VarManipMethod): VarManipOp =
+    VarManipOp(kind: vmMethod, methodCall: methodCall)
+
+proc newIndexOp*(indexExpr: string): VarManipOp =
+    VarManipOp(kind: vmIndex, indexExpr: indexExpr)
+
+proc evaluateVarManipulationOps*(baseValue: VarValue,
+        ops: seq[VarManipOp]): VarValue =
+    ## Apply methods and indexes in the order they were written, so
+    ## `${version.split('.')[0:2].join('.')}` slices before joining.
+    result = baseValue
+    for op in ops:
+        case op.kind
+        of vmMethod:
+            result = applyMethod(result, op.methodCall.name, op.methodCall.args)
+        of vmIndex:
+            result = applyIndex(result, op.indexExpr)
+
 proc evaluateVarManipulation*(baseValue: VarValue, methods: seq[VarManipMethod],
         indexExpr: string = ""): VarValue =
-    ## Apply a chain of methods and optional indexing to a base value
-    ## Example: ${version.split('.')[0:2].join('.')}
+    ## Legacy entry point: methods first, then one optional index. New callers
+    ## should use `evaluateVarManipulationOps` for source-order chains.
     result = baseValue
-
-    # First apply indexing if present and no methods
-    if methods.len == 0 and indexExpr != "":
-        return applyIndex(result, indexExpr)
-
-    # Apply each method in sequence
-    for i, m in methods:
+    for m in methods:
         result = applyMethod(result, m.name, m.args)
-        # If this is the last method and we have an index, apply it
-        if i == methods.len - 1 and indexExpr != "":
-            result = applyIndex(result, indexExpr)
-
-    return result
+    if indexExpr != "":
+        result = applyIndex(result, indexExpr)
 
 # Helper functions for common operations
 proc splitVar*(value: string, delimiter: string): seq[string] =

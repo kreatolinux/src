@@ -12,7 +12,8 @@ import cores/backends/[adapter_runtime, backend_runtime],
   cores/manifest/[coredirs, manifest, discovery, modes],
   cores/daemon/[daemon, logging, shutdown, shutdown_linux],
   cores/sessions/[lingerfs, session_manager, session_runtime_linux, sessions],
-  cores/lifecycle/state
+  cores/lifecycle/state,
+  cores/daemon/readiness
 import jumpstartcore/[cgroups, environment, errors, reaper, spawn]
 
 proc usage(message: string) {.noreturn.} =
@@ -43,11 +44,22 @@ when not defined(jumpstartTestHooks):
 # (`single`, `emergency`, ...): PID 1 ignores them instead of refusing to boot.
 let runsAsInit = getCurrentProcessId() == 1
 var userFlag = false
+# `--ready-fd N` (only with --user): the readiness pipe of a user daemon the
+# system daemon started for a session (cores/daemon/readiness). It is marked
+# close-on-exec before anything else runs, so no child ever inherits it.
+var readyNotifier = newReadyNotifier(-1)
 if not runsAsInit:
-  if paramCount() > 1: usage("too many arguments")
-  if paramCount() == 1:
-    if paramStr(1) != "--user": usage("unknown argument: " & paramStr(1))
-    userFlag = true
+  var args: seq[string]
+  for i in 1 .. paramCount(): args.add paramStr(i)
+  try:
+    let parsed = parseDaemonArgs(args)
+    userFlag = parsed.user
+    if parsed.readyFd >= 0:
+      try: readyNotifier = newReadyNotifier(parsed.readyFd)
+      except OSError as e:
+        stderr.writeLine("jumpstart: readiness descriptor unusable: " & e.msg)
+  except ValueError as e:
+    usage(e.msg)
 
 let realUid = int(getuid())
 var mode: CoreMode
@@ -82,7 +94,8 @@ when defined(jumpstartTestHooks):
     systemRuntimeRoot: testRoot / "run",
     systemCgroupRoot: (if testCgroup.len > 0: testCgroup / "jumpstart" else: testRoot / "cgroup"),
     systemLogPath: testRoot / "log", systemSocketPath: testRoot / "jumpstart.sock",
-    lingerRoot: testRoot / "etc/users/linger", userCoreRelative: "cores",
+    lingerRoot: testRoot / "etc/users/linger",
+    userDefaultEnabledRoot: testRoot / "etc/users/cores/enabled", userCoreRelative: "cores",
     userConfigRelative: "config", userStateRelative: "state",
     userDataRelative: "data", fallbackRuntimeRelative: "runtime",
     userCgroupRoot: (if testCgroup.len > 0: testCgroup / "jumpstart/users"
@@ -267,6 +280,8 @@ nativeCtx.pump = proc() =
     try: discard coreReaper.drain()
     except Exception: discard
   else: coreDaemon.nativePump()
+nativeCtx.shouldStop = proc(): bool =
+  not coreDaemon.isNil and coreDaemon.shutdownRequested
 let nativeCallbacks = serviceHandlerCallbacks(nativeCtx, jumpstartVersion)
 
 var roots: seq[CoreRoot]
@@ -318,8 +333,8 @@ proc pendingMounts(): seq[string] =
 
 var config = DaemonConfig(mode: mode, version: jumpstartVersion, paths: paths,
   roots: roots,
-  statePaths: StatePaths(enabledDir: paths.enabledRoot, lockFile: paths.stateLock,
-                         trustedUid: trustedOwner),
+  # User mode: plus the root-owned site defaults.
+  statePaths: statePathsFor(paths, trustedOwner, systemOwner),
   discoveryOptions: DiscoveryOptions(systemOwner: systemOwner),
   trustedPeerUid: trustedPeer,
   cgroupsAvailable: cgroupsAvailable, cgroupMount: "/sys/fs/cgroup",
@@ -327,6 +342,9 @@ var config = DaemonConfig(mode: mode, version: jumpstartVersion, paths: paths,
   mountFstab: mountFstab, filesystemsWaitMs: testFsWaitMs, runtime: runtimeConfig, native: nativeCallbacks,
   logger: logger, account: accountOf, pendingMounts: pendingMounts,
   listenFd: listenFd, shutdownTriggerFd: triggerFd, procRoot: "/proc")
+if readyNotifier.active:
+  config.onStartupComplete = proc() =
+    if readyNotifier.notifyReady(): say(clInfo, "readiness notified")
 when defined(jumpstartTestHooks):
   let faultFile = getEnv("JUMPSTART_TEST_FAULT_FILE")
   if faultFile.len > 0:

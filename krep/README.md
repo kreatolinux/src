@@ -121,13 +121,20 @@ target copies this layout:
 ```text
 share/krep/
   rootfs/
-    arch/<architecture>/configs/<buildType>.kg
+    arch/<architecture>/configs/<buildType>.kg  # e.g. gnome-live.kg, tty-live.kg
     overlay/                 # optional, copied if krep/data/rootfs/overlay exists
   iso/
-    overlay/                 # common live-root files
+    overlay/                 # optional common live-root files
     overlays/<init-name>/    # optional init-specific files
+    fragments/<name>/        # optional feature-selected files
+    trim/<name>.kg           # optional `krep iso --trim` policy
     grub.cfg                 # GRUB template
 ```
+
+No live policy ships in `krep/data/iso`: a live medium's user, host name,
+machine ID, getty and sshd rules are package content (for a Jumpstart medium,
+`kreato-live-essentials`). The overlay and fragment directories are only the
+mechanism for a `--dataDir` of your own.
 
 The built binary uses `out/share/krep`; the installed binary uses
 `share/krep` beneath its installation prefix. Set `KREP_DATA_DIR` to select a

@@ -1,4 +1,4 @@
-import std/[unittest, os, posix, osproc, strutils]
+import std/[unittest, os, posix, osproc, strutils, json]
 import ../../../kpkg/modules/[sqlite, commonPaths]
 import ../../../kpkg/modules/transactions/[main, history, barrier]
 
@@ -59,13 +59,17 @@ suite "durable history restore":
         check readFile(payload) == "original"
         check expandSymlink(root / "link") == "original-target"
         for entry in listHistory(root): check entry.state == "undone"
-        for id in ids:
-          check loadTransaction(kpkgJournalDir / (id & ".journal")).state == tsRolledBack
+        # The undo is recorded with the history record, not in a crash journal.
+        for entry in listHistory(root):
+          for member in parseJson(readFile(entry.path / "entry.json"))["ids"]:
+            check loadHistoryArchive(entry.path, member.getStr()).state == tsRolledBack
+            check not fileExists(kpkgJournalDir / (member.getStr() & ".journal"))
         recoverHistoryRestores() # completed recovery is a no-op
         closeDb()
         removeDir(root)
         for id in ids:
-          removeFile(kpkgJournalDir / (id & ".journal"))
+          if fileExists(kpkgJournalDir / (id & ".journal")):
+            removeFile(kpkgJournalDir / (id & ".journal"))
           removeDir(kpkgBackupDir / id)
 
   test "directory metadata failure replays":
@@ -89,7 +93,8 @@ suite "durable history restore":
     check listHistory(root)[0].state == "undone"
     closeDb()
     removeDir(root)
-    removeFile(kpkgJournalDir / (tx.id & ".journal"))
+    if fileExists(kpkgJournalDir / (tx.id & ".journal")):
+      removeFile(kpkgJournalDir / (tx.id & ".journal"))
     removeDir(kpkgBackupDir / tx.id)
 
   test "corrupt snapshots refuse intent and recovery":
@@ -141,7 +146,8 @@ suite "durable history restore":
     check not hasHistoryRestore()
     closeDb()
     removeDir(root)
-    removeFile(kpkgJournalDir / (tx.id & ".journal"))
+    if fileExists(kpkgJournalDir / (tx.id & ".journal")):
+      removeFile(kpkgJournalDir / (tx.id & ".journal"))
 
   test "abandoned pending and corrupt journals fail closed":
     let root = "/tmp/kpkg-atomic-pending-" & $getpid()
@@ -160,7 +166,8 @@ suite "durable history restore":
     expect IOError: cancelHistory(session)
     check fileExists(session.path / "pending.json")
     removeDir(session.path) # Explicit fixture cleanup, not cancellation.
-    removeFile(kpkgJournalDir / (tx.id & ".journal"))
+    if fileExists(kpkgJournalDir / (tx.id & ".journal")):
+      removeFile(kpkgJournalDir / (tx.id & ".journal"))
     let bad = kpkgJournalDir / "corrupt.journal"
     writeFile(bad, "{broken")
     expect IOError: discard getActiveTransactions()

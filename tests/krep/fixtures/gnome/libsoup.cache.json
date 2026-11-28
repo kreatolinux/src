@@ -1,0 +1,22 @@
+[
+ 4,
+ {
+  "libsoup": {
+   "3.6.6": {
+    "tar.xz": "3.6/libsoup-3.6.6.tar.xz"
+   },
+   "3.7.1": {
+    "tar.xz": "3.7/libsoup-3.7.1.tar.xz"
+   },
+   "3.7.3": {
+    "tar.xz": "3.7/libsoup-3.7.3.tar.xz"
+   },
+   "3.8.0": {
+    "tar.xz": "3.8/libsoup-3.8.0.tar.xz"
+   },
+   "3.8.1": {
+    "tar.xz": "3.8/libsoup-3.8.1.tar.xz"
+   }
+  }
+ }
+]

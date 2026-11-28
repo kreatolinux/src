@@ -168,6 +168,24 @@ proc setSourcePermissions*() =
                 debug "Failed to set owner for " & path.path
 
 
+proc cachedSourceMatches*(path: string, sourceEntry: SourceEntry): bool =
+  ## True when the cached archive at `path` already satisfies the recipe's
+  ## checksum, so the download can be skipped.
+  var sumType = ""
+  var expected = ""
+  if not isEmptyOrWhitespace(sourceEntry.b2sum):
+    (sumType, expected) = ("b2", sourceEntry.b2sum)
+  elif not isEmptyOrWhitespace(sourceEntry.sha512sum):
+    (sumType, expected) = ("sha512", sourceEntry.sha512sum)
+  elif not isEmptyOrWhitespace(sourceEntry.sha256sum):
+    (sumType, expected) = ("sha256", sourceEntry.sha256sum)
+  if sumType == "" or expected == "SKIP":
+    return false
+  try:
+    return getSum(path, sumType) == expected
+  except CatchableError:
+    return false
+
 proc sourceDownloaderImpl(runf: runFile, pkgName: string, sourceDir: string,
         runFilePath: string) =
     ## Wrapper function for downloading and extracting sources
@@ -198,7 +216,13 @@ proc sourceDownloaderImpl(runf: runFile, pkgName: string, sourceDir: string,
 
 
         if not isLocalFile:
-            downloadSource(source, sourcePath, pkgName)
+            # Reuse an archive already in the source cache when its checksum
+            # matches: the build host may not reach the upstream, and a
+            # mismatch falls through to the normal download path, which
+            # reports the real error.
+            if not (fileExists(sourcePath) and cachedSourceMatches(
+                    sourcePath, sourceEntry)):
+                downloadSource(source, sourcePath, pkgName)
 
         verifyChecksum(filename, sourcePath, source, sourceEntry, sourceDir, isLocalFile)
 
