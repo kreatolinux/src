@@ -500,11 +500,13 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
         # case.
         removeInternal(package, root, ignoreReplaces = true,
                 noRunfile = false, depCheck = false,
-                initCheck = false, historyTx = tx)
+                initCheck = false, historyTx = tx,
+                preservePaths = pkg.backup)
       else:
         removeInternal(package, root, ignoreReplaces = true,
                 noRunfile = false, depCheck = false,
-                kreatoPath = kreatoReleasePath, historyTx = tx)
+                kreatoPath = kreatoReleasePath, historyTx = tx,
+                preservePaths = pkg.backup)
 
     discard existsOrCreateDir(root&"/var")
     discard existsOrCreateDir(root&"/var/cache")

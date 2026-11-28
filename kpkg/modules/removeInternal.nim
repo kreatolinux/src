@@ -57,7 +57,7 @@ proc removeInternal*(package: string, root = "",
         ignoreReplaces = false, force = true, depCheck = false,
             noRunfile = false, fullPkgList = @[""], removeConfigs = false,
                 runPostRemove = false, initCheck = true, kreatoPath = "",
-                historyTx: Transaction = nil) =
+                historyTx: Transaction = nil, preservePaths: seq[string] = @[]) =
 
   createLockfile()
   defer: removeLockfile()
@@ -71,7 +71,8 @@ proc removeInternal*(package: string, root = "",
         markHistoryBarrier(root, "init-specific package removal is not supported by rollback")
       removeInternal(package&"-"&init, root, installedDir, ignoreReplaces,
           force, depCheck, noRunfile, fullPkgList, removeConfigs, runPostRemove,
-          kreatoPath = kreatoPath, historyTx = historyTx)
+          kreatoPath = kreatoPath, historyTx = historyTx,
+          preservePaths = preservePaths)
 
   var actualPackage: string
 
@@ -116,13 +117,15 @@ proc removeInternal*(package: string, root = "",
   withOwnershipLock:
     let ownerIndex = loadOwnerIndex(root)
     let aliasLinks = dirAliases(root)
+    let preserved = if preservePaths.len > 0: preservePaths
+                    else: pkg.backup.split("!!k!!")
     for line in listFiles:
       if removalProtected(root, actualPackage, line, ownerIndex, aliasLinks):
         debug "keeping '" & line & "': owned by another package"
         protectedPaths.incl(line)
         continue
       if not removeConfigs and not noRunfile:
-        if not (line in pkg.backup.split("!!k!!")):
+        if not (line in preserved):
           discard tryRemoveFileCustom(root&"/"&line)
       else:
         discard tryRemoveFileCustom(root&"/"&line)
