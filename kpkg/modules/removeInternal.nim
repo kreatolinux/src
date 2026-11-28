@@ -119,13 +119,16 @@ proc removeInternal*(package: string, root = "",
     let aliasLinks = dirAliases(root)
     let preserved = if preservePaths.len > 0: preservePaths
                     else: pkg.backup.split("!!k!!")
+    var preservedSet = initHashSet[string]()
+    for path in preserved:
+      preservedSet.incl(path.strip(chars = {'/', '\\'}))
     for line in listFiles:
       if removalProtected(root, actualPackage, line, ownerIndex, aliasLinks):
         debug "keeping '" & line & "': owned by another package"
         protectedPaths.incl(line)
         continue
       if not removeConfigs and not noRunfile:
-        if not (line in preserved):
+        if not preservedSet.contains(line.strip(chars = {'/', '\\'})):
           discard tryRemoveFileCustom(root&"/"&line)
       else:
         discard tryRemoveFileCustom(root&"/"&line)
