@@ -483,6 +483,12 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
       # Backup all files from the old package
       let oldFiles = getListFiles(package, root)
       for f in oldFiles:
+        # Backup-listed files are preserved by removeInternal and skipped by
+        # the installer. Do not record them as deleted: a rollback would try
+        # to copy the backup over a live file such as a bind-mounted
+        # /etc/resolv.conf in CI.
+        if f.strip(chars = {'/', '\\'}) in pkg.backup:
+          continue
         let fullPath = root & "/" & f
         if fileExists(fullPath) or symlinkExists(fullPath):
           let backupPath = tx.backupFile(fullPath)
