@@ -493,8 +493,14 @@ proc installPkgImpl(repo: string, package: string, root: string, runf = runFile(
 
       # Remove old package from database (but files are backed up)
       if kTarget != kpkgTarget(root, releasePath = kreatoReleasePath):
+        # Preserve backup-listed files across reinstall. `noRunfile=true`
+        # removes every file in the old package, including configs the new
+        # archive then skips, which fails on bind-mounted files such as
+        # /etc/resolv.conf in CI and loses user configuration in the general
+        # case.
         removeInternal(package, root, ignoreReplaces = true,
-                noRunfile = true, initCheck = false, historyTx = tx)
+                noRunfile = false, depCheck = false,
+                initCheck = false, historyTx = tx)
       else:
         removeInternal(package, root, ignoreReplaces = true,
                 noRunfile = false, depCheck = false,
