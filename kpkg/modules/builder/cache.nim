@@ -90,11 +90,16 @@ proc shouldInstallFromCache*(cache: CacheConfig, pkg: runFile): bool =
   ##
   ## Returns true if:
   ##   - Cache exists
-  ##   - useCacheIfAvailable is true
+  ##   - useCacheIfAvailable or binCache is true
   ##   - dontInstall is false
   ##   - Package is not in ignoreUseCacheIfAvailable list
+  ##
+  ## binCache alone is enough: `--useCacheIfAvailable=false --binCache` means
+  ## "rebuild what was requested, take dependencies from published binaries".
+  ## The build command puts the requested packages into
+  ## ignoreUseCacheIfAvailable in that case, so only dependencies get here.
 
-  if not cache.useCacheIfAvailable:
+  if not cache.useCacheIfAvailable and not cache.binCache:
     return false
 
   if cache.dontInstall:

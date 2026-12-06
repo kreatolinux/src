@@ -671,7 +671,11 @@ proc buildAllPackagesInSandbox*(deps: var seq[string], depGraph: dependencyGraph
   while i < deps.len:
     let pkg = deps[i]
     try:
-      if sandboxCfg.binCache and not sandboxCfg.isInstallDir:
+      # Requested packages are always rebuilt, so fetching their published
+      # archive would only be wasted bandwidth.
+      if sandboxCfg.binCache and not sandboxCfg.isInstallDir and
+          lastPathPart(parsePkgInfo(pkg).name) notin
+              sandboxCfg.ignoreUseCacheIfAvailable:
         # Prefer a published binary for this dependency. seedBinaryArchive
         # populates the local archive cache that builderImpl() consults, so a
         # hit skips the source build entirely; a miss falls through unchanged.

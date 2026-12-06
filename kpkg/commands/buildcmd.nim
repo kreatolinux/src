@@ -669,6 +669,15 @@ proc build*(no = false, yes = false, root = "/",
     # Get build dependents for cache invalidation
     let gD = getDependents(deps)
 
+    # With --binCache but without --useCacheIfAvailable the cache may only
+    # satisfy dependencies: the requested packages themselves are always
+    # rebuilt, even when a published or local archive of the same
+    # version-release exists.
+    var cacheBypass = gD & forcedRebuilds
+    if binCache and not useCacheIfAvailable:
+      for pkg in requestedPackages:
+        cacheBypass.add(lastPathPart(parsePkgInfo(pkg).name))
+
     # Create sandbox configuration
     var sandboxCfg = initSandboxConfig(
       fullRootPath = fullRootPath,
@@ -685,7 +694,7 @@ proc build*(no = false, yes = false, root = "/",
       ignorePostInstall = ignorePostInstall,
       deferPostInstall = deferPostInstall,
       manualInstallList = p,
-      ignoreUseCacheIfAvailable = gD & forcedRebuilds,
+      ignoreUseCacheIfAvailable = cacheBypass,
       root = root,
       pkgPaths = pkgPaths,
       commit = commitCtx.commit,
