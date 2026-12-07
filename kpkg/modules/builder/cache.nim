@@ -16,7 +16,6 @@ import ../runparser
 import ../libarchive
 import ../commonPaths
 import ../config
-import ../checksums
 import ../downloader
 import ../../../common/logging
 
@@ -177,25 +176,12 @@ proc seedBinaryArchive*(pkg: runFile, kTarget: string,
       continue
 
     if fileExists(dest):
-      # Binaries are checksummed against the first source entry when the
-      # recipe provides one; otherwise the mirror is trusted as install does.
-      #
-      # `pkg` is parsed for this build's target architecture, so entry 0 is
-      # always a source this build uses, never another arch's.
-      #
-      # The b2sum is only a sanity check on the mirror: a recipe whose first
-      # source is a local patch (no b2sum) or uses another checksum family has
-      # no value here, and the mirror is trusted exactly as `kpkg install`
-      # trusts it. Do not borrow another family's digest: it is a different
-      # file's digest.
-      let expected = if pkg.sources.len > 0: pkg.sources[0].b2sum else: ""
-      if expected != "":
-        let actual = getSum(dest, "b2")
-        if expected != actual:
-          warn "binCache: checksum mismatch for " & tarball &
-              ", falling back to a source build"
-          removeFile(dest)
-          return false
+      # The archive itself is not compared with the recipe's checksums: those
+      # describe the upstream sources, never the built archive, so comparing
+      # them made every recipe with a b2sum (llvm, for example) look corrupt
+      # and fall back to a source build. Like `kpkg install`, the archive is
+      # trusted as the mirror serves it and each file is verified against its
+      # pkgsums.ini entry when the archive is installed.
       info "using cached binary for " & pkg.pkg
       return true
 
