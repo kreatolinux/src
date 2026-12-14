@@ -236,6 +236,15 @@ proc createEnv(root: string, ignorePostInstall = false,
   case rootCoreutils:
     of "gnu": envRoots.add("gnu-core")
     of "busybox": envRoots.add("busybox")
+  # installFromRoot copies files by their owner in the source root's database.
+  # A second coreutils provider installed there (gnu-coreutils is a build
+  # dependency of systemd and gnu-core) takes over the busybox applet paths it
+  # overwrites, so the declared provider no longer lists them and they never
+  # reach the env, including /usr/bin/env, which updateTrust execs. Seed every
+  # installed provider.
+  for provider in ["gnu-coreutils", "busybox"]:
+    if provider notin envRoots and packageExists(provider, root):
+      envRoots.add(provider)
 
   envRoots.add(rootTls)
   # Do not copy the host init when an explicit native target requests another
