@@ -780,6 +780,10 @@ proc canDownloadBinary*(package: string, version: string, binrepos: seq[string],
   ## Check if a binary is downloadable from any mirror (without actually
   ## downloading). Uses a native HTTP HEAD request with a short timeout
   ## instead of spawning curl.
+  ##
+  ## HttpClient.timeout is in milliseconds. It was 10, so the HEAD request
+  ## gave up after 10 ms ("Call to 'readLine' timed out") and every binary
+  ## looked missing unless the mirror answered almost at once.
 
   let tarball = package & "-" & version & ".kpkg"
 
@@ -788,7 +792,7 @@ proc canDownloadBinary*(package: string, version: string, binrepos: seq[string],
       continue
     let url = "https://" & binrepo & "/archives/system/" & kTarget & "/" & tarball
     try:
-      var client = newHttpClient(timeout = 10, userAgent = "kpkg")
+      var client = newHttpClient(timeout = 10_000, userAgent = "kpkg")
       defer: client.close()
       let resp = client.request(url, HttpHead)
       if resp.code.is2xx:
